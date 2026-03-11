@@ -6,8 +6,7 @@ use std::path::Path;
 use std::thread;
 
 use crate::engine::Engine;
-use crate::reader::CsvU16RowReader;
-use crate::transaction::{TransactionRecord, TransactionType, parse_transaction_row_bytes_into};
+use crate::transaction::{CsvTransactionReader, TransactionRecord, TransactionType};
 
 pub fn run(path: &Path, workers: usize) -> Result<(), Box<dyn Error>> {
     run_path_inner(path, workers, true)
@@ -67,12 +66,7 @@ fn run_reader_inner<R: BufRead>(
         }
 
         if write_output {
-            let writer = io::stdout();
-            let mut csv_writer = csv::WriterBuilder::new()
-                .has_headers(false)
-                .from_writer(writer);
-            csv_writer.write_record(["client", "available", "held", "total", "locked"])?;
-            csv_writer.flush()?;
+            println!("client,available,held,total,locked");
         }
 
         for tx in dump_txs {
@@ -113,12 +107,7 @@ fn run_workers(files: Vec<File>, workers: usize, write_output: bool) -> Result<(
     }
 
     if write_output {
-        let writer = io::stdout();
-        let mut csv_writer = csv::WriterBuilder::new()
-            .has_headers(false)
-            .from_writer(writer);
-        csv_writer.write_record(["client", "available", "held", "total", "locked"])?;
-        csv_writer.flush()?;
+        println!("client,available,held,total,locked");
     }
 
     for tx in dump_txs {
@@ -165,7 +154,7 @@ fn worker_loop<R: BufRead>(
     dump_rx: Receiver<()>,
 ) {
     let mut engine = Engine::new();
-    let mut it = CsvU16RowReader::new(reader);
+    let mut it = CsvTransactionReader::new(reader);
     let mut record = TransactionRecord {
         client: 0,
         tx: 0,
@@ -174,26 +163,17 @@ fn worker_loop<R: BufRead>(
     };
 
     loop {
-        let next = match it.next() {
+        let next = match it.next_for_thread_into(workers, thread_idx, &mut record) {
             Ok(next) => next,
             Err(e) => {
-                eprintln!("error reading transaction stream: {}", e);
+                eprintln!("error reading/parsing transaction stream: {}", e);
                 continue;
             }
         };
 
-        let Some((id, row_bytes)) = next else {
+        let Some(()) = next else {
             break;
         };
-
-        if (id as usize) % workers != thread_idx {
-            continue;
-        }
-
-        if let Err(e) = parse_transaction_row_bytes_into(row_bytes, &mut record) {
-            eprintln!("error parsing transaction: {}", e);
-            continue;
-        }
 
         if let Err(e) = engine.process_transaction(&record) {
             eprintln!(
@@ -211,11 +191,6 @@ fn worker_loop<R: BufRead>(
         .expect("controller hung up before dump signal");
 
     if write_output {
-        // Write results to stdout
-        let mut csv_writer = csv::WriterBuilder::new()
-            .has_headers(false)
-            .from_writer(io::stdout());
-        engine.to_csv(&mut csv_writer).unwrap();
-        csv_writer.flush().unwrap();
+        engine.to_csv(&mut io::stdout()).unwrap();
     }
 }

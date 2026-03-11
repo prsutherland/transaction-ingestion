@@ -1,5 +1,4 @@
 use rust_decimal::Decimal;
-use serde::{Serialize, Serializer, ser::SerializeStruct};
 use std::{
     collections::{
         HashMap,
@@ -164,20 +163,5 @@ impl Account {
             }
             Vacant(_) => Err(err_msg("transaction not found")),
         }
-    }
-}
-
-impl Serialize for Account {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        let mut state = serializer.serialize_struct("Account", 5)?;
-        state.serialize_field("client", &self.client)?;
-        state.serialize_field("available", &self.available.normalize())?;
-        state.serialize_field("held", &self.held.normalize())?;
-        state.serialize_field("total", &(self.available + self.held).normalize())?;
-        state.serialize_field("locked", &self.locked)?;
-        state.end()
     }
 }

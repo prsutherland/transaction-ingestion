@@ -1,6 +1,5 @@
 pub mod account;
 pub mod engine;
-pub mod reader;
 pub mod router;
 pub mod transaction;
 

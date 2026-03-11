@@ -1,7 +1,7 @@
 use std::io::Cursor;
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
-use transaction_ingestion::reader::CsvU16RowReader;
+use transaction_ingestion::transaction::{CsvTransactionReader, TransactionRecord, TransactionType};
 
 fn build_csv_input(iterations: u32) -> Vec<u8> {
     let mut csv_input = String::from("type,client,tx,amount\n");
@@ -27,10 +27,19 @@ fn bench_csv_parse_throughput(c: &mut Criterion) {
         &iterations,
         |b, _| {
             b.iter(|| {
-                let mut csv_reader = CsvU16RowReader::new(Cursor::new(&csv_input));
+                let mut csv_reader = CsvTransactionReader::new(Cursor::new(&csv_input));
+                let mut record = TransactionRecord {
+                    client: 0,
+                    tx: 0,
+                    tx_type: TransactionType::Deposit,
+                    amount: None,
+                };
 
                 let mut total = 0;
-                while let Some(_) = csv_reader.next().expect("failed to parse row") {
+                while let Some(()) = csv_reader
+                    .next_for_thread_into(1, 0, &mut record)
+                    .expect("failed to parse row")
+                {
                     total += 1;
                 }
                 total

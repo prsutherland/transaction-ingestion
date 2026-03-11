@@ -3,6 +3,7 @@ use std::{
     error::Error,
     io::Write,
 };
+use rust_decimal::Decimal;
 
 use crate::{
     account::Account,
@@ -59,14 +60,32 @@ impl Engine {
         result
     }
 
-    pub fn to_csv<W: Write>(&self, csv_writer: &mut csv::Writer<W>) -> Result<(), Box<dyn Error>> {
+    pub fn to_csv(&self, writer: &mut impl Write) -> Result<(), Box<dyn Error>> {
         // Account iteration order is intentionally unspecified (HashMap-backed) to keep
         // ingestion operations O(1) and avoid extra sort work in the hot path.
         for account in self.lookup.values() {
-            csv_writer.serialize(account)?;
+            let total = account.available + account.held;
+            writeln!(
+                writer,
+                "{},{},{},{},{}",
+                account.client,
+                decimal_to_csv(account.available),
+                decimal_to_csv(account.held),
+                decimal_to_csv(total),
+                account.locked
+            )?;
         }
-        csv_writer.flush()?;
+
         Ok(())
+    }
+}
+
+#[inline]
+fn decimal_to_csv(value: Decimal) -> String {
+    if value.is_zero() {
+        "0".to_string()
+    } else {
+        value.normalize().to_string()
     }
 }
 
@@ -94,11 +113,7 @@ mod tests {
 
     fn csv_output(engine: &Engine) -> csv::Reader<Cursor<Vec<u8>>> {
         let mut buffer = Vec::new();
-        let mut csv_writer = csv::WriterBuilder::new()
-            .has_headers(false)
-            .from_writer(&mut buffer);
-        engine.to_csv(&mut csv_writer).unwrap();
-        drop(csv_writer);
+        engine.to_csv(&mut buffer).unwrap();
         let output = String::from_utf8(buffer).unwrap();
         csv::ReaderBuilder::new()
             .has_headers(false)
