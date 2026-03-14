@@ -49,6 +49,7 @@ impl Engine {
             TransactionType::Dispute => account.dispute(record.tx),
             TransactionType::Resolve => account.resolve(record.tx),
             TransactionType::Chargeback => account.chargeback(record.tx),
+            TransactionType::HeaderRow => Ok(()), // Can't really happen
         };
 
         // Roll back first-touch account creation when a non-funding operation fails

@@ -163,23 +163,21 @@ fn worker_loop<R: BufRead>(
     };
 
     loop {
-        let next = match it.next_for_thread_into(workers, thread_idx, &mut record) {
-            Ok(next) => next,
+        let result = it.next_for_thread_into(workers as u16, thread_idx as u16, &mut record);
+        match result {
             Err(e) => {
                 eprintln!("error reading/parsing transaction stream: {}", e);
                 continue;
-            }
-        };
-
-        let Some(()) = next else {
-            break;
-        };
-
-        if let Err(e) = engine.process_transaction(&record) {
-            eprintln!(
-                "error processing account={} transaction={}: {}",
-                record.client, record.tx, e
-            );
+            },
+            Ok(false) => break,
+            Ok(true) => {
+                if let Err(e) = engine.process_transaction(&record) {
+                    eprintln!(
+                        "error processing account={} transaction={}: {}",
+                        record.client, record.tx, e
+                    );
+                }
+            },
         }
     }
 
