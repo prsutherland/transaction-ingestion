@@ -1,9 +1,10 @@
 use std::{
-    collections::{HashMap, hash_map::Entry},
+    collections::hash_map::Entry,
     error::Error,
     io::Write,
 };
 use rust_decimal::Decimal;
+use rustc_hash::FxHashMap;
 
 use crate::{
     account::Account,
@@ -13,13 +14,13 @@ use crate::{
 
 #[derive(Default)]
 pub struct Engine {
-    lookup: HashMap<u16, Account>,
+    lookup: FxHashMap<u16, Account>,
 }
 
 impl Engine {
     pub fn new() -> Self {
         Self {
-            lookup: HashMap::new(),
+            lookup: FxHashMap::default(),
         }
     }
 

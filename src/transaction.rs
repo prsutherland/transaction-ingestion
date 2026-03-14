@@ -1,6 +1,6 @@
 use rust_decimal::Decimal;
 use std::io::BufRead;
-use std::{error::Error, str};
+use std::error::Error;
 
 use smallvec::SmallVec;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

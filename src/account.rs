@@ -1,9 +1,7 @@
 use rust_decimal::Decimal;
+use rustc_hash::FxHashMap;
 use std::{
-    collections::{
-        HashMap,
-        hash_map::Entry::{Occupied, Vacant},
-    },
+    collections::hash_map::Entry::{Occupied, Vacant},
     error::Error,
 };
 
@@ -28,7 +26,7 @@ pub struct Account {
     pub available: Decimal,
     pub held: Decimal,
     pub locked: bool,
-    pub transactions: HashMap<u32, TransactionState>,
+    pub transactions: FxHashMap<u32, TransactionState>,
 }
 
 impl Account {
@@ -40,7 +38,7 @@ impl Account {
             available: Decimal::ZERO,
             held: Decimal::ZERO,
             locked: false,
-            transactions: HashMap::new(),
+            transactions: FxHashMap::default(),
         }
     }
 

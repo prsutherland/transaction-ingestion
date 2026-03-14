@@ -7,6 +7,7 @@ edition = "2024"
 crossbeam-channel = "0.5.15"
 num_cpus = "1.17.0"
 rust_decimal = "1.40.0"
+rustc-hash = "2"
 smallvec = "1.15.1"
 
 [dev-dependencies]
@@ -24,9 +25,3 @@ harness = false
 [[bench]]
 name = "upper_bound_bench"
 harness = false
-
-[profile.release]
-debug = 1
-
-[profile.bench]
-debug = 1
