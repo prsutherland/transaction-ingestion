@@ -25,7 +25,7 @@ fn bench_full_transaction_throughput(c: &mut Criterion) {
     group.throughput(Throughput::Elements((iterations * 2) as u64));
 
     let csv_input = build_csv_input(iterations);
-    let workers = 1;
+    let workers = 8;
 
     group.bench_with_input(
         BenchmarkId::new("router_run", iterations),

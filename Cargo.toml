@@ -24,3 +24,9 @@ harness = false
 [[bench]]
 name = "upper_bound_bench"
 harness = false
+
+[profile.release]
+debug = 1
+
+[profile.bench]
+debug = 1

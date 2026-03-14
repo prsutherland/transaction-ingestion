@@ -36,7 +36,7 @@ fn bench_csv_parse_throughput(c: &mut Criterion) {
                 };
 
                 let mut total = 0;
-                while let Some(()) = csv_reader
+                while csv_reader
                     .next_for_thread_into(1, 0, &mut record)
                     .expect("failed to parse row")
                 {

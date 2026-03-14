@@ -52,6 +52,7 @@ impl<R: BufRead> CsvTransactionReader<R> {
         let mut in_quotes = false;
         let mut cell_had_quotes = false;
         let mut beginning_quotes = SmallVec::<[isize; 8]>::with_capacity(4);
+        beginning_quotes.push(-1);
         let mut ending_quotes = SmallVec::<[usize; 8]>::with_capacity(4);
 
         loop {
@@ -61,6 +62,9 @@ impl<R: BufRead> CsvTransactionReader<R> {
                 break; // EOF mid-record; finalize below
             }
             let chunk_len = chunk.len();
+            let mut handled_row = false;
+            let mut consume_len = 0usize;
+            let mut return_result: Option<Result<bool, Box<dyn Error>>> = None;
             for (idx, b) in chunk.iter().enumerate() {
                 if pending_quote {
                     pending_quote = false;
@@ -103,13 +107,10 @@ impl<R: BufRead> CsvTransactionReader<R> {
                             
                             // Clear current row and continue to next line
                             self.current_row.clear();
-
-                            continue;
+                            handled_row = true;
+                            consume_len = idx + 1;
+                            break;
                         } else {
-                            println!("current_row: {:?}", str::from_utf8(&self.current_row).unwrap());
-                            println!("beginning_quotes: {:?}", beginning_quotes);
-                            println!("ending_quotes: {:?}", ending_quotes);
-
                             let result = finalize_row_for_thread_into(
                                 self.current_row.as_slice(),
                                 workers,
@@ -122,15 +123,16 @@ impl<R: BufRead> CsvTransactionReader<R> {
                             beginning_quotes.push(-1);
                             ending_quotes.clear();
                             self.current_row.clear();
+                            consume_len = idx + 1;
 
                             if let Ok(false) = result {
                                 // Ignore this row because it doesn't match our thread
-                                continue;
+                                handled_row = true;
+                                break;
                             }
 
-                            // Tell bufreader we're done with everything up to idx
-                            self.reader.consume(idx + 1);
-                            return result;
+                            return_result = Some(result);
+                            break;
                         }
                     }
                     b',' if !in_quotes => {
@@ -144,6 +146,14 @@ impl<R: BufRead> CsvTransactionReader<R> {
                 }
             }
 
+            if handled_row {
+                self.reader.consume(consume_len);
+                continue;
+            }
+            if let Some(result) = return_result {
+                self.reader.consume(consume_len);
+                return result;
+            }
             self.current_row.extend_from_slice(chunk);
             self.reader.consume(chunk_len);
         }
@@ -177,17 +187,23 @@ fn finalize_row_for_thread_into(
     beginning_quotes: &mut SmallVec<[isize; 8]>,
     ending_quotes: &mut SmallVec<[usize; 8]>,
 ) -> Result<bool, Box<dyn Error>> {
-    if beginning_quotes.len() != ending_quotes.len() {
-        return Err("mismatched quotes".into());
-    } else if beginning_quotes.len() < 2 {
+    if beginning_quotes.len() < 3 {
         return Err("missing required fields".into());
-    } else if beginning_quotes.len() == 2 {
-        beginning_quotes.push(row.len() as isize);
-        ending_quotes.push(row.len());
-    } else if beginning_quotes.len() > 3 {
+    } else if beginning_quotes.len() > 4 {
         return Err("too many fields".into());
     }
-    let mut quotes = beginning_quotes.iter().zip(ending_quotes.iter()).map(|(start, end)| &row[*start as usize + 1..*end]);
+
+    if ending_quotes.len() + 1 == beginning_quotes.len() {
+        ending_quotes.push(row.len());
+    }
+    if beginning_quotes.len() != ending_quotes.len() {
+        return Err("mismatched quotes".into());
+    }
+
+    let mut quotes = beginning_quotes
+        .iter()
+        .zip(ending_quotes.iter())
+        .map(|(start, end)| trim_ascii(&row[(*start + 1) as usize..*end]));
     let tx_type_field = quotes.next().unwrap();
 
     record.client = parse_u16_ascii(quotes.next().unwrap()).ok_or("invalid client")?;
@@ -197,7 +213,7 @@ fn finalize_row_for_thread_into(
 
     record.tx_type = parse_tx_type(tx_type_field)?;
     record.tx = parse_u32_ascii(quotes.next().unwrap()).ok_or("invalid tx")?;
-    record.amount = parse_amount(quotes.next().unwrap())?;
+    record.amount = parse_amount(quotes.next().unwrap_or(b""))?;
 
     Ok(true)
 }
@@ -221,15 +237,28 @@ fn parse_amount(bytes: &[u8]) -> Result<Option<Decimal>, Box<dyn Error>> {
     if bytes.is_empty() {
         return Ok(None);
     }
-    let decimal = Decimal::from_str_exact(str::from_utf8(bytes)?)?;
-
-    // We reject invalid scale and negative amounts at parse time so downstream account
-    // logic can assume already-sanitized money values.
-    if decimal.scale() <= 4 && !decimal.is_sign_negative() {
-        Ok(Some(decimal))
-    } else {
-        Err("invalid amount".into())
+    let mut total: i64 = 0;
+    let mut scale: i32 = -1;
+    for b in bytes {
+        match b {
+            b'.' => {
+                scale = 0;
+            },
+            b'0'..=b'9' => {
+                if scale >= 0 {
+                    scale += 1;
+                    if scale > 4 {
+                        return Err("invalid amount".into());
+                    }
+                }
+                total = total * 10 + (b - b'0') as i64;
+            }
+            _ => {
+                return Err("invalid amount".into());
+            }
+        }
     }
+    Ok(Some(Decimal::new(total, scale as u32)))
 }
 
 #[inline]
@@ -298,7 +327,7 @@ mod tests {
             .next_for_thread_into(1, 0, &mut record)
             .expect("reader should parse first data row");
 
-        assert_eq!(parsed, Some(()));
+        assert!(parsed);
         assert_eq!(record.client, 123);
     }
 
@@ -337,7 +366,7 @@ mod tests {
             .next_for_thread_into(2, 0, &mut record)
             .expect("reader should skip non-matching row and continue");
 
-        assert_eq!(parsed, Some(()));
+        assert!(parsed);
         assert_eq!(record.client, 2);
     }
 

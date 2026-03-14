@@ -121,6 +121,7 @@ fn run_workers(files: Vec<File>, workers: usize, write_output: bool) -> Result<(
     Ok(())
 }
 
+#[inline]
 fn worker_loop_file(
     file: File,
     workers: usize,
@@ -133,6 +134,7 @@ fn worker_loop_file(
     worker_loop(reader, workers, thread_idx, write_output, done_tx, dump_rx);
 }
 
+#[inline]
 fn worker_loop_reader(
     bytes: &[u8],
     workers: usize,
@@ -145,6 +147,7 @@ fn worker_loop_reader(
     worker_loop(reader, workers, thread_idx, write_output, done_tx, dump_rx);
 }
 
+#[inline]
 fn worker_loop<R: BufRead>(
     reader: R,
     workers: usize,
