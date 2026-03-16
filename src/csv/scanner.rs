@@ -15,7 +15,10 @@ impl<'a> RoutedRowScanner<'a> {
     }
 
     #[inline]
-    pub fn next_routed_row(&mut self, worker_mask: u16) -> Result<Option<(usize, RowRef)>, CsvError> {
+    pub fn next_routed_row(
+        &mut self,
+        worker_mask: u16,
+    ) -> Result<Option<(usize, RowRef)>, CsvError> {
         loop {
             let Some((row_ref, commas)) = self.next_row_ref() else {
                 return Ok(None);
@@ -92,7 +95,11 @@ impl<'a> RoutedRowScanner<'a> {
 }
 
 #[inline]
-fn route_row_for_worker(row: &[u8], worker_mask: u16, commas: &ArrayVec<usize, 2>) -> Result<u16, CsvError> {
+fn route_row_for_worker(
+    row: &[u8],
+    worker_mask: u16,
+    commas: &ArrayVec<usize, 2>,
+) -> Result<u16, CsvError> {
     let client_field = read_second_field(row, commas)?;
     let client = parse_u16_ascii(client_field).ok_or(CsvError::InvalidClient)?;
     Ok(client & worker_mask)
@@ -147,14 +154,14 @@ mod tests {
         let mut scanner = RoutedRowScanner::new(bytes);
 
         let first = scanner
-            .next_routed_row(2)
+            .next_routed_row(1)
             .expect("routing should succeed")
             .expect("first data row should exist");
         let second = scanner
-            .next_routed_row(2)
+            .next_routed_row(1)
             .expect("routing should succeed")
             .expect("second data row should exist");
-        let done = scanner.next_routed_row(2).expect("routing should succeed");
+        let done = scanner.next_routed_row(3).expect("routing should succeed");
 
         assert_eq!(first.0, 1);
         assert_eq!(second.0, 0);
@@ -171,11 +178,11 @@ mod tests {
         let done = scanner.next_row_ref();
 
         assert_eq!(
-            first.as_slice(bytes).expect("valid bounds"),
+            first.0.as_slice(bytes).expect("valid bounds"),
             b"deposit,\"12\n34\",1,1.0"
         );
         assert_eq!(
-            second.as_slice(bytes).expect("valid bounds"),
+            second.0.as_slice(bytes).expect("valid bounds"),
             b"withdrawal,2,2,1.0"
         );
         assert!(done.is_none());
@@ -187,7 +194,7 @@ mod tests {
         let mut scanner = RoutedRowScanner::new(bytes);
 
         let err = scanner
-            .next_routed_row(4)
+            .next_routed_row(3)
             .expect_err("client must be numeric");
         assert_eq!(err.to_string(), "invalid client");
     }
@@ -198,10 +205,10 @@ mod tests {
         let mut scanner = RoutedRowScanner::new(bytes);
 
         let first = scanner
-            .next_routed_row(4)
+            .next_routed_row(3)
             .expect("routing should succeed")
             .expect("first data row should exist");
-        let done = scanner.next_routed_row(4).expect("routing should succeed");
+        let done = scanner.next_routed_row(3).expect("routing should succeed");
 
         assert_eq!(first.0, 1);
         assert!(done.is_none());

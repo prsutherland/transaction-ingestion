@@ -80,10 +80,8 @@ fn collect_field_bounds(
                 if beginning_quotes.try_push(idx as isize).is_err() {
                     return Err(CsvError::TooManyFields);
                 }
-                if !cell_had_quotes {
-                    if ending_quotes.try_push(idx).is_err() {
-                        return Err(CsvError::TooManyFields);
-                    }
+                if !cell_had_quotes && ending_quotes.try_push(idx).is_err() {
+                    return Err(CsvError::TooManyFields);
                 }
                 cell_had_quotes = false;
             }
@@ -103,10 +101,10 @@ fn collect_field_bounds(
         return Err(CsvError::MismatchedQuotes);
     }
 
-    if ending_quotes.len() + 1 == beginning_quotes.len() {
-        if ending_quotes.try_push(row.len()).is_err() {
-            return Err(CsvError::TooManyFields);
-        }
+    if ending_quotes.len() + 1 == beginning_quotes.len()
+        && ending_quotes.try_push(row.len()).is_err()
+    {
+        return Err(CsvError::TooManyFields);
     }
     if beginning_quotes.len() != ending_quotes.len() {
         return Err(CsvError::MismatchedQuotes);
