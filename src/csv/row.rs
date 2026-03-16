@@ -1,4 +1,4 @@
-use std::error::Error;
+use super::error::CsvError;
 
 pub const ROUTER_BATCH_SIZE: usize = 2048;
 
@@ -10,9 +10,9 @@ pub struct RowRef {
 
 impl RowRef {
     #[inline]
-    pub fn as_slice<'a>(&self, bytes: &'a [u8]) -> Result<&'a [u8], Box<dyn Error>> {
+    pub fn as_slice<'a>(&self, bytes: &'a [u8]) -> Result<&'a [u8], CsvError> {
         if self.start > self.end || self.end > bytes.len() {
-            return Err("invalid row reference bounds".into());
+            return Err(CsvError::InvalidRowReferenceBounds);
         }
         Ok(&bytes[self.start..self.end])
     }

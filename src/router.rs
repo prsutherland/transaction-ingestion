@@ -2,7 +2,7 @@ use crossbeam_channel::{Receiver, Sender, TryRecvError, bounded};
 use std::{
     error::Error,
     fs::File,
-    io::{self, BufRead, BufReader},
+    io::{BufRead, BufReader},
     mem,
     path::Path,
     thread,
@@ -51,8 +51,6 @@ fn run_reader_inner<R: BufRead>(
 }
 
 fn run_slice_inner(raw: &[u8], workers: u16, write_output: bool) -> Result<(), Box<dyn Error>> {
-    let (done_tx, done_rx) = bounded::<()>(workers as usize);
-    let mut dump_txs: Vec<Sender<()>> = Vec::with_capacity(workers as usize);
     let mut work_txs: Vec<Sender<Box<RowBatch>>> = Vec::with_capacity(workers as usize);
     let mut work_rxs: Vec<Receiver<Box<RowBatch>>> = Vec::with_capacity(workers as usize);
     let (recycle_tx, recycle_rx) =
@@ -66,23 +64,12 @@ fn run_slice_inner(raw: &[u8], workers: u16, write_output: bool) -> Result<(), B
 
     thread::scope(|scope| {
         let shared = raw;
+        let mut handles = Vec::with_capacity(workers as usize);
         for work_rx in work_rxs {
-            let worker_done_tx = done_tx.clone();
             let worker_recycle_tx = recycle_tx.clone();
-            let (dump_tx, dump_rx) = bounded::<()>(1);
-            dump_txs.push(dump_tx);
-            scope.spawn(move || {
-                worker_loop(
-                    shared,
-                    work_rx,
-                    write_output,
-                    worker_done_tx,
-                    dump_rx,
-                    worker_recycle_tx,
-                )
-            });
+            let handle = scope.spawn(move || worker_loop(shared, work_rx, worker_recycle_tx));
+            handles.push(handle);
         }
-        drop(done_tx);
         drop(recycle_tx);
 
         let mut scanner = RoutedRowScanner::new(shared);
@@ -119,16 +106,16 @@ fn run_slice_inner(raw: &[u8], workers: u16, write_output: bool) -> Result<(), B
         }
         drop(work_txs);
 
-        for _ in 0..workers {
-            done_rx.recv().expect("worker hung up before completion");
-        }
-
         if write_output {
             println!("client,available,held,total,locked");
-        }
-
-        for tx in dump_txs {
-            tx.send(()).expect("worker hung up before dump signal");
+            for handle in handles {
+                let engine = handle.join().expect("worker thread panicked");
+                engine.to_csv(&mut std::io::stdout())?;
+            }
+        } else {
+            for handle in handles {
+                let _ = handle.join().expect("worker thread panicked");
+            }
         }
 
         Ok::<(), Box<dyn Error>>(())
@@ -141,11 +128,8 @@ fn run_slice_inner(raw: &[u8], workers: u16, write_output: bool) -> Result<(), B
 fn worker_loop(
     bytes: &[u8],
     work_rx: Receiver<Box<RowBatch>>,
-    write_output: bool,
-    done_tx: Sender<()>,
-    dump_rx: Receiver<()>,
     recycle_tx: Sender<Box<RowBatch>>,
-) {
+) -> Engine {
     let mut engine = Engine::new();
     let mut record = TransactionRecord {
         client: 0,
@@ -175,16 +159,7 @@ fn worker_loop(
         }
     }
 
-    done_tx
-        .send(())
-        .expect("controller hung up before completion");
-    dump_rx
-        .recv()
-        .expect("controller hung up before dump signal");
-
-    if write_output {
-        engine.to_csv(&mut io::stdout()).unwrap();
-    }
+    engine
 }
 
 #[inline]

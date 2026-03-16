@@ -1,8 +1,8 @@
 use rust_decimal::Decimal;
 use smallvec::SmallVec;
-use std::error::Error;
 
 use crate::{
+    csv::error::CsvError,
     csv::row::RowRef,
     transaction::{TransactionRecord, TransactionType},
 };
@@ -12,7 +12,7 @@ pub fn parse_row_ref_into(
     bytes: &[u8],
     row_ref: RowRef,
     record: &mut TransactionRecord,
-) -> Result<(), Box<dyn Error>> {
+) -> Result<(), CsvError> {
     let row = row_ref.as_slice(bytes)?;
     let mut beginning_quotes: SmallVec<[isize; 8]> = smallvec![-1];
     let mut ending_quotes: SmallVec<[usize; 8]> = smallvec![];
@@ -20,9 +20,9 @@ pub fn parse_row_ref_into(
     collect_field_bounds(row, &mut beginning_quotes, &mut ending_quotes)?;
 
     if beginning_quotes.len() < 3 {
-        return Err("missing required fields".into());
+        return Err(CsvError::MissingRequiredFields);
     } else if beginning_quotes.len() > 4 {
-        return Err("too many fields".into());
+        return Err(CsvError::TooManyFields);
     }
 
     let mut quotes = beginning_quotes
@@ -31,9 +31,9 @@ pub fn parse_row_ref_into(
         .map(|(start, end)| trim_ascii(&row[(*start + 1) as usize..*end]));
     let tx_type_field = quotes.next().unwrap();
 
-    record.client = parse_u16_ascii(quotes.next().unwrap()).ok_or("invalid client")?;
+    record.client = parse_u16_ascii(quotes.next().unwrap()).ok_or(CsvError::InvalidClient)?;
     record.tx_type = parse_tx_type(tx_type_field)?;
-    record.tx = parse_u32_ascii(quotes.next().unwrap()).ok_or("invalid tx")?;
+    record.tx = parse_u32_ascii(quotes.next().unwrap()).ok_or(CsvError::InvalidTx)?;
     record.amount = parse_amount(quotes.next().unwrap_or(b""))?;
 
     Ok(())
@@ -44,7 +44,7 @@ fn collect_field_bounds(
     row: &[u8],
     beginning_quotes: &mut SmallVec<[isize; 8]>,
     ending_quotes: &mut SmallVec<[usize; 8]>,
-) -> Result<(), Box<dyn Error>> {
+) -> Result<(), CsvError> {
     beginning_quotes.clear();
     beginning_quotes.push(-1);
     ending_quotes.clear();
@@ -91,23 +91,23 @@ fn collect_field_bounds(
     }
 
     if in_quotes || pending_quote {
-        return Err("mismatched quotes".into());
+        return Err(CsvError::MismatchedQuotes);
     }
 
     if ending_quotes.len() + 1 == beginning_quotes.len() {
         ending_quotes.push(row.len());
     }
     if beginning_quotes.len() != ending_quotes.len() {
-        return Err("mismatched quotes".into());
+        return Err(CsvError::MismatchedQuotes);
     }
 
     Ok(())
 }
 
 #[inline]
-fn parse_tx_type(bytes: &[u8]) -> Result<TransactionType, Box<dyn Error>> {
+fn parse_tx_type(bytes: &[u8]) -> Result<TransactionType, CsvError> {
     if bytes.len() < 2 {
-        return Err("invalid type".into());
+        return Err(CsvError::InvalidType);
     }
     match &bytes[..2] {
         b"de" => Ok(TransactionType::Deposit),
@@ -116,12 +116,12 @@ fn parse_tx_type(bytes: &[u8]) -> Result<TransactionType, Box<dyn Error>> {
         b"re" => Ok(TransactionType::Resolve),
         b"ch" => Ok(TransactionType::Chargeback),
         b"ty" => Ok(TransactionType::HeaderRow),
-        _ => Err("invalid type".into()),
+        _ => Err(CsvError::InvalidType),
     }
 }
 
 #[inline]
-fn parse_amount(bytes: &[u8]) -> Result<Option<Decimal>, Box<dyn Error>> {
+fn parse_amount(bytes: &[u8]) -> Result<Option<Decimal>, CsvError> {
     if bytes.is_empty() {
         return Ok(None);
     }
@@ -136,13 +136,13 @@ fn parse_amount(bytes: &[u8]) -> Result<Option<Decimal>, Box<dyn Error>> {
                 if scale >= 0 {
                     scale += 1;
                     if scale > 4 {
-                        return Err("invalid amount".into());
+                        return Err(CsvError::InvalidAmount);
                     }
                 }
                 total = total * 10 + (b - b'0') as i64;
             }
             _ => {
-                return Err("invalid amount".into());
+                return Err(CsvError::InvalidAmount);
             }
         }
     }

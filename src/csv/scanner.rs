@@ -1,5 +1,4 @@
-use std::error::Error;
-
+use super::error::CsvError;
 use super::parser::{parse_u16_ascii, trim_ascii};
 use super::row::RowRef;
 
@@ -17,7 +16,7 @@ impl<'a> RoutedRowScanner<'a> {
     pub fn next_routed_row(
         &mut self,
         workers: u16,
-    ) -> Result<Option<(usize, RowRef)>, Box<dyn Error>> {
+    ) -> Result<Option<(usize, RowRef)>, CsvError> {
         loop {
             let Some(row_ref) = self.next_row_ref() else {
                 return Ok(None);
@@ -95,20 +94,20 @@ impl<'a> RoutedRowScanner<'a> {
 fn route_row_for_worker(
     row: &[u8],
     workers: u16,
-) -> Result<Option<u16>, Box<dyn Error>> {
+) -> Result<Option<u16>, CsvError> {
     let (tx_type_field, client_field) = read_first_two_fields(row)?;
     if tx_type_field.starts_with(b"ty") {
         return Ok(None);
     }
 
-    let client = parse_u16_ascii(client_field).ok_or("invalid client")?;
+    let client = parse_u16_ascii(client_field).ok_or(CsvError::InvalidClient)?;
     Ok(Some(client % workers))
 }
 
 #[inline]
 fn read_first_two_fields(
     row: &[u8],
-) -> Result<(&[u8], &[u8]), Box<dyn Error>> {
+) -> Result<(&[u8], &[u8]), CsvError> {
     let mut field_starts = [0usize, 0usize];
     let mut field_ends = [0usize, 0usize];
     let mut field_idx = 0usize;
@@ -149,7 +148,7 @@ fn read_first_two_fields(
     }
 
     if field_idx < 2 {
-        return Err("missing required fields".into());
+        return Err(CsvError::MissingRequiredFields);
     }
 
     let first = strip_outer_quotes(trim_ascii(&row[field_starts[0]..field_ends[0]]));
