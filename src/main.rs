@@ -3,7 +3,6 @@ use transaction_ingestion::{input_path, router};
 
 fn main() -> Result<(), Box<dyn Error>> {
     let path = input_path()?;
-    let workers = num_cpus::get();
-    router::run(path.as_path(), workers)?;
+    router::run(path.as_path(), 4)?;
     Ok(())
 }

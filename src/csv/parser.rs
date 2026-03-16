@@ -1,5 +1,5 @@
+use arrayvec::ArrayVec;
 use rust_decimal::Decimal;
-use smallvec::SmallVec;
 
 use crate::{
     csv::error::CsvError,
@@ -14,8 +14,9 @@ pub fn parse_row_ref_into(
     record: &mut TransactionRecord,
 ) -> Result<(), CsvError> {
     let row = row_ref.as_slice(bytes)?;
-    let mut beginning_quotes: SmallVec<[isize; 8]> = smallvec![-1];
-    let mut ending_quotes: SmallVec<[usize; 8]> = smallvec![];
+    let mut beginning_quotes: ArrayVec<isize, 8> = ArrayVec::new();
+    let _ = beginning_quotes.try_push(-1);
+    let mut ending_quotes: ArrayVec<usize, 8> = ArrayVec::new();
 
     collect_field_bounds(row, &mut beginning_quotes, &mut ending_quotes)?;
 
@@ -42,11 +43,11 @@ pub fn parse_row_ref_into(
 #[inline]
 fn collect_field_bounds(
     row: &[u8],
-    beginning_quotes: &mut SmallVec<[isize; 8]>,
-    ending_quotes: &mut SmallVec<[usize; 8]>,
+    beginning_quotes: &mut ArrayVec<isize, 8>,
+    ending_quotes: &mut ArrayVec<usize, 8>,
 ) -> Result<(), CsvError> {
     beginning_quotes.clear();
-    beginning_quotes.push(-1);
+    let _ = beginning_quotes.try_push(-1);
     ending_quotes.clear();
 
     let mut pending_quote = false;
@@ -60,7 +61,9 @@ fn collect_field_bounds(
                 continue;
             }
             in_quotes = false;
-            ending_quotes.push(idx.saturating_sub(1));
+            if ending_quotes.try_push(idx.saturating_sub(1)).is_err() {
+                return Err(CsvError::TooManyFields);
+            }
         }
 
         match *b {
@@ -74,9 +77,13 @@ fn collect_field_bounds(
                 }
             }
             b',' if !in_quotes => {
-                beginning_quotes.push(idx as isize);
+                if beginning_quotes.try_push(idx as isize).is_err() {
+                    return Err(CsvError::TooManyFields);
+                }
                 if !cell_had_quotes {
-                    ending_quotes.push(idx);
+                    if ending_quotes.try_push(idx).is_err() {
+                        return Err(CsvError::TooManyFields);
+                    }
                 }
                 cell_had_quotes = false;
             }
@@ -85,7 +92,9 @@ fn collect_field_bounds(
     }
 
     if pending_quote {
-        ending_quotes.push(row.len().saturating_sub(1));
+        if ending_quotes.try_push(row.len().saturating_sub(1)).is_err() {
+            return Err(CsvError::TooManyFields);
+        }
         pending_quote = false;
         in_quotes = false;
     }
@@ -95,7 +104,9 @@ fn collect_field_bounds(
     }
 
     if ending_quotes.len() + 1 == beginning_quotes.len() {
-        ending_quotes.push(row.len());
+        if ending_quotes.try_push(row.len()).is_err() {
+            return Err(CsvError::TooManyFields);
+        }
     }
     if beginning_quotes.len() != ending_quotes.len() {
         return Err(CsvError::MismatchedQuotes);
@@ -126,27 +137,40 @@ fn parse_amount(bytes: &[u8]) -> Result<Option<Decimal>, CsvError> {
         return Ok(None);
     }
     let mut total: i64 = 0;
-    let mut scale: i32 = -1;
-    for b in bytes {
+    let mut scale: u32 = 0;
+    let mut seen_dot = false;
+    let mut seen_digit = false;
+
+    for &b in bytes {
         match b {
             b'.' => {
-                scale = 0;
+                if seen_dot {
+                    return Err(CsvError::InvalidAmount);
+                }
+                seen_dot = true;
             }
             b'0'..=b'9' => {
-                if scale >= 0 {
+                seen_digit = true;
+                total = total
+                    .checked_mul(10)
+                    .and_then(|n| n.checked_add((b - b'0') as i64))
+                    .ok_or(CsvError::InvalidAmount)?;
+                if seen_dot {
                     scale += 1;
                     if scale > 4 {
                         return Err(CsvError::InvalidAmount);
                     }
                 }
-                total = total * 10 + (b - b'0') as i64;
             }
-            _ => {
-                return Err(CsvError::InvalidAmount);
-            }
+            _ => return Err(CsvError::InvalidAmount),
         }
     }
-    Ok(Some(Decimal::new(total, scale as u32)))
+
+    if !seen_digit {
+        return Err(CsvError::InvalidAmount);
+    }
+
+    Ok(Some(Decimal::new(total, scale)))
 }
 
 #[inline]
@@ -275,6 +299,34 @@ mod tests {
 
         let err = parse_row_ref_into(bytes, row_ref, &mut record).expect_err("must fail");
         assert_eq!(err.to_string(), "invalid amount");
+    }
+
+    #[test]
+    fn parse_row_ref_into_rejects_amount_with_multiple_decimal_points() {
+        let bytes = b"deposit,1,2,1.2.3";
+        let row_ref = RowRef {
+            start: 0,
+            end: bytes.len(),
+        };
+        let mut record = blank_record();
+
+        let err = parse_row_ref_into(bytes, row_ref, &mut record).expect_err("must fail");
+        assert_eq!(err.to_string(), "invalid amount");
+    }
+
+    #[test]
+    fn parse_row_ref_into_rejects_amount_without_digits() {
+        let malformed_rows: [&[u8]; 3] = [b"deposit,1,2,.", b"deposit,1,2,..", b"deposit,1,2,...."];
+        for bytes in malformed_rows {
+            let row_ref = RowRef {
+                start: 0,
+                end: bytes.len(),
+            };
+            let mut record = blank_record();
+
+            let err = parse_row_ref_into(bytes, row_ref, &mut record).expect_err("must fail");
+            assert_eq!(err.to_string(), "invalid amount");
+        }
     }
 
     #[test]

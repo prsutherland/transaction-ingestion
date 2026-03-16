@@ -1,5 +1,7 @@
+use arrayvec::ArrayVec;
+
 use super::error::CsvError;
-use super::parser::{parse_u16_ascii, trim_ascii};
+use super::parser::parse_u16_ascii;
 use super::row::RowRef;
 
 pub struct RoutedRowScanner<'a> {
@@ -13,40 +15,36 @@ impl<'a> RoutedRowScanner<'a> {
     }
 
     #[inline]
-    pub fn next_routed_row(
-        &mut self,
-        workers: u16,
-    ) -> Result<Option<(usize, RowRef)>, CsvError> {
+    pub fn next_routed_row(&mut self, worker_mask: u16) -> Result<Option<(usize, RowRef)>, CsvError> {
         loop {
-            let Some(row_ref) = self.next_row_ref() else {
+            let Some((row_ref, commas)) = self.next_row_ref() else {
                 return Ok(None);
             };
 
             let row = row_ref.as_slice(self.bytes)?;
-            if row.is_empty() {
+            if row.is_empty() || row.starts_with(b"ty") || row.starts_with(b"\"ty") {
                 continue;
             }
 
-            match route_row_for_worker(
-                row,
-                workers,
-            )? {
-                None => continue,
-                Some(worker_idx) => return Ok(Some((worker_idx as usize, row_ref))),
-            }
+            let worker_idx = route_row_for_worker(row, worker_mask, &commas)?;
+            return Ok(Some((worker_idx as usize, row_ref)));
         }
     }
 
     #[inline]
-    fn next_row_ref(&mut self) -> Option<RowRef> {
+    fn next_row_ref(&mut self) -> Option<(RowRef, ArrayVec<usize, 2>)> {
         if self.cursor >= self.bytes.len() {
             return None;
         }
 
-        let start = self.cursor;
         let mut i = self.cursor;
+        while i < self.bytes.len() && self.bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let start = i;
         let mut in_quotes = false;
         let mut pending_quote = false;
+        let mut commas: ArrayVec<usize, 2> = ArrayVec::new();
 
         while i < self.bytes.len() {
             let b = self.bytes[i];
@@ -74,7 +72,10 @@ impl<'a> RoutedRowScanner<'a> {
                         end -= 1;
                     }
                     self.cursor = i + 1;
-                    return Some(RowRef { start, end });
+                    return Some((RowRef { start, end }, commas));
+                }
+                b',' if !in_quotes && commas.len() < 2 => {
+                    commas.push(i - start);
                 }
                 _ => {}
             }
@@ -83,86 +84,57 @@ impl<'a> RoutedRowScanner<'a> {
 
         self.cursor = self.bytes.len();
         let mut end = self.bytes.len();
-        if end > start && self.bytes[end - 1] == b'\r' {
+        while end > start && self.bytes[end - 1].is_ascii_whitespace() {
             end -= 1;
         }
-        Some(RowRef { start, end })
+        Some((RowRef { start, end }, commas))
     }
 }
 
 #[inline]
-fn route_row_for_worker(
-    row: &[u8],
-    workers: u16,
-) -> Result<Option<u16>, CsvError> {
-    let (tx_type_field, client_field) = read_first_two_fields(row)?;
-    if tx_type_field.starts_with(b"ty") {
-        return Ok(None);
-    }
-
+fn route_row_for_worker(row: &[u8], worker_mask: u16, commas: &ArrayVec<usize, 2>) -> Result<u16, CsvError> {
+    let client_field = read_second_field(row, commas)?;
     let client = parse_u16_ascii(client_field).ok_or(CsvError::InvalidClient)?;
-    Ok(Some(client % workers))
+    Ok(client & worker_mask)
 }
 
 #[inline]
-fn read_first_two_fields(
-    row: &[u8],
-) -> Result<(&[u8], &[u8]), CsvError> {
-    let mut field_starts = [0usize, 0usize];
-    let mut field_ends = [0usize, 0usize];
-    let mut field_idx = 0usize;
-    let mut field_start = 0usize;
-    let mut pending_quote = false;
-    let mut in_quotes = false;
-
-    for (idx, b) in row.iter().enumerate() {
-        if pending_quote {
-            pending_quote = false;
-            if *b == b'"' {
-                continue;
-            }
-            in_quotes = false;
-        }
-
-        match *b {
-            b'"' => {
-                if in_quotes {
-                    pending_quote = true;
-                } else {
-                    in_quotes = true;
-                }
-            }
-            b',' if !in_quotes => {
-                if field_idx < 2 {
-                    field_starts[field_idx] = field_start;
-                    field_ends[field_idx] = idx;
-                    field_idx += 1;
-                    if field_idx == 2 {
-                        break;
-                    }
-                }
-                field_start = idx + 1;
-            }
-            _ => {}
-        }
-    }
-
-    if field_idx < 2 {
+fn read_second_field<'a>(row: &'a [u8], commas: &ArrayVec<usize, 2>) -> Result<&'a [u8], CsvError> {
+    if commas.len() < 2 {
         return Err(CsvError::MissingRequiredFields);
     }
+    let mut start = commas[0] + 1;
+    let mut end = commas[1];
 
-    let first = strip_outer_quotes(trim_ascii(&row[field_starts[0]..field_ends[0]]));
-    let second = strip_outer_quotes(trim_ascii(&row[field_starts[1]..field_ends[1]]));
-    Ok((first, second))
-}
-
-#[inline]
-fn strip_outer_quotes(field: &[u8]) -> &[u8] {
-    if field.len() >= 2 && field[0] == b'"' && field[field.len() - 1] == b'"' {
-        &field[1..field.len() - 1]
-    } else {
-        field
+    // Remove pre quote whitespace
+    while start < end && row[start].is_ascii_whitespace() {
+        start += 1;
     }
+    // Remove quote
+    if start < end && row[start] == b'"' {
+        start += 1;
+    }
+    // Remove post quote whitespace
+    while start < end && row[start].is_ascii_whitespace() {
+        start += 1;
+    }
+
+    // Remove pre-quote whitespace from end
+    while end > start && row[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+    // Remove quote from end
+    if end > start && row[end - 1] == b'"' {
+        end -= 1;
+    }
+    // Remove post-quote whitespace from end
+    while end > start && row[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+    if start > end {
+        return Err(CsvError::InvalidRowReferenceBounds);
+    }
+    Ok(&row[start..end])
 }
 
 #[cfg(test)]
@@ -214,7 +186,24 @@ mod tests {
         let bytes = b"deposit,abc,1,1.0\n";
         let mut scanner = RoutedRowScanner::new(bytes);
 
-        let err = scanner.next_routed_row(4).expect_err("client must be numeric");
+        let err = scanner
+            .next_routed_row(4)
+            .expect_err("client must be numeric");
         assert_eq!(err.to_string(), "invalid client");
+    }
+
+    #[test]
+    fn next_routed_row_accepts_quoted_first_field() {
+        let bytes = b"\"deposit\",1,1,1.0\n";
+        let mut scanner = RoutedRowScanner::new(bytes);
+
+        let first = scanner
+            .next_routed_row(4)
+            .expect("routing should succeed")
+            .expect("first data row should exist");
+        let done = scanner.next_routed_row(4).expect("routing should succeed");
+
+        assert_eq!(first.0, 1);
+        assert!(done.is_none());
     }
 }

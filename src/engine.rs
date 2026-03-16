@@ -8,6 +8,7 @@ use crate::{
     transaction::{TransactionRecord, TransactionType},
 };
 
+#[derive(Default)]
 pub struct Engine {
     lookup: FxHashMap<u16, Account>,
 }

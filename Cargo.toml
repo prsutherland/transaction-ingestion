@@ -4,11 +4,12 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+arrayvec = "0.7.6"
 crossbeam-channel = "0.5.15"
-num_cpus = "1.17.0"
+memmap2 = "0.9.10"
+rtrb = "0.3.3"
 rust_decimal = "1.40.0"
 rustc-hash = "2"
-smallvec = "1.15.1"
 
 [dev-dependencies]
 criterion = "0.7"
@@ -24,4 +25,8 @@ harness = false
 
 [[bench]]
 name = "upper_bound_bench"
+harness = false
+
+[[bench]]
+name = "file_load_bench"
 harness = false

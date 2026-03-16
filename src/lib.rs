@@ -1,6 +1,3 @@
-#[macro_use]
-extern crate smallvec;
-
 pub mod account;
 pub mod csv;
 pub mod engine;
