@@ -1,4 +1,3 @@
-use num_cpus;
 use std::error::Error;
 use transaction_ingestion::input_path;
 use transaction_ingestion::router;

@@ -1,10 +1,6 @@
-use std::{
-    collections::hash_map::Entry,
-    error::Error,
-    io::Write,
-};
 use rust_decimal::Decimal;
 use rustc_hash::FxHashMap;
+use std::{collections::hash_map::Entry, error::Error, io::Write};
 
 use crate::{
     account::Account,
@@ -84,11 +80,7 @@ impl Engine {
 
 #[inline]
 fn decimal_to_csv(value: Decimal) -> String {
-    if value.is_zero() {
-        "0".to_string()
-    } else {
-        value.normalize().to_string()
-    }
+    value.normalize().to_string()
 }
 
 #[cfg(test)]

@@ -1,7 +1,9 @@
 use std::io::Cursor;
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
-use transaction_ingestion::transaction::{CsvTransactionReader, TransactionRecord, TransactionType};
+use transaction_ingestion::transaction::{
+    CsvTransactionReader, TransactionRecord, TransactionType,
+};
 
 fn build_csv_input(iterations: u32) -> Vec<u8> {
     let mut csv_input = String::from("type,client,tx,amount\n");

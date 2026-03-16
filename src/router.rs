@@ -1,65 +1,99 @@
 use crossbeam_channel::{Receiver, Sender, bounded};
-use std::error::Error;
-use std::fs::File;
-use std::io::{self, BufRead, BufReader, Cursor};
-use std::path::Path;
-use std::thread;
+use std::{
+    error::Error,
+    fs::File,
+    io::{self, BufRead, BufReader},
+    mem,
+    path::Path,
+    thread,
+};
 
+use crate::csv::parser::parse_row_ref_into;
+use crate::csv::row::{ROUTER_BATCH_SIZE, RowBatch};
+use crate::csv::scanner::RoutedRowScanner;
 use crate::engine::Engine;
-use crate::transaction::{CsvTransactionReader, TransactionRecord, TransactionType};
+use crate::transaction::{TransactionRecord, TransactionType};
 
 pub fn run(path: &Path, workers: usize) -> Result<(), Box<dyn Error>> {
-    run_path_inner(path, workers, true)
+    assert!(workers > 0);
+    let file = File::open(path)?;
+    let reader = BufReader::with_capacity(1 << 20, file);
+    run_reader_inner(reader, workers as u16, true)
 }
 
 pub fn run_reader_without_output<R: BufRead>(
     reader: R,
     workers: usize,
 ) -> Result<(), Box<dyn Error>> {
-    run_reader_inner(reader, workers, false)
-}
-
-fn run_path_inner(path: &Path, workers: usize, write_output: bool) -> Result<(), Box<dyn Error>> {
-    assert!(workers > 0);
-    let mut files = Vec::with_capacity(workers);
-    for _ in 0..workers {
-        files.push(File::open(path)?);
-    }
-    run_workers(files, workers, write_output)
+    run_reader_inner(reader, workers as u16, false)
 }
 
 fn run_reader_inner<R: BufRead>(
     reader: R,
-    workers: usize,
+    workers: u16,
     write_output: bool,
 ) -> Result<(), Box<dyn Error>> {
     assert!(workers > 0);
-
     let mut raw = Vec::with_capacity(1 << 20);
     let mut reader = reader;
     reader.read_to_end(&mut raw)?;
-    let shared = raw.as_slice();
+    run_bytes_inner(raw, workers, write_output)
+}
 
-    let (done_tx, done_rx) = bounded::<()>(workers);
-    let mut dump_txs: Vec<Sender<()>> = Vec::with_capacity(workers);
+fn run_bytes_inner(raw: Vec<u8>, workers: u16, write_output: bool) -> Result<(), Box<dyn Error>> {
+    let (done_tx, done_rx) = bounded::<()>(workers as usize);
+    let mut dump_txs: Vec<Sender<()>> = Vec::with_capacity(workers as usize);
+    let mut work_txs: Vec<Sender<RowBatch>> = Vec::with_capacity(workers as usize);
+    let mut work_rxs: Vec<Receiver<RowBatch>> = Vec::with_capacity(workers as usize);
+    for _ in 0..workers {
+        // Used in SPSC mode (single parser producer / single worker consumer).
+        let (work_tx, work_rx) = bounded::<RowBatch>(ROUTER_BATCH_SIZE);
+        work_txs.push(work_tx);
+        work_rxs.push(work_rx);
+    }
 
     thread::scope(|scope| {
-        for thread_idx in 0..workers {
+        let shared = raw.as_slice();
+        for work_rx in work_rxs {
             let worker_done_tx = done_tx.clone();
             let (dump_tx, dump_rx) = bounded::<()>(1);
             dump_txs.push(dump_tx);
-            scope.spawn(move || {
-                worker_loop_reader(
-                    shared,
-                    workers,
-                    thread_idx,
-                    write_output,
-                    worker_done_tx,
-                    dump_rx,
-                )
-            });
+            scope
+                .spawn(move || worker_loop(shared, work_rx, write_output, worker_done_tx, dump_rx));
         }
         drop(done_tx);
+
+        let mut scanner = RoutedRowScanner::new(shared);
+        let mut batches: Vec<RowBatch> = vec![RowBatch::new(); workers as usize];
+        loop {
+            let routed = scanner.next_routed_row(workers);
+            match routed {
+                Ok(Some((worker_idx, row_ref))) => {
+                    let batch = &mut batches[worker_idx];
+                    batch.push(row_ref);
+                    if batch.is_full() {
+                        let full_batch = mem::take(batch);
+                        work_txs[worker_idx]
+                            .send(full_batch)
+                            .expect("worker hung up before ingest completion");
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    eprintln!("error reading/parsing transaction stream: {}", e);
+                }
+            }
+        }
+
+        for (worker_idx, batch) in batches.iter_mut().enumerate() {
+            if !batch.is_empty() {
+                let tail_batch = mem::take(batch);
+                work_txs[worker_idx]
+                    .send(tail_batch)
+                    .expect("worker hung up before ingest completion");
+            }
+        }
+        drop(work_txs);
 
         for _ in 0..workers {
             done_rx.recv().expect("worker hung up before completion");
@@ -79,85 +113,15 @@ fn run_reader_inner<R: BufRead>(
     Ok(())
 }
 
-fn run_workers(files: Vec<File>, workers: usize, write_output: bool) -> Result<(), Box<dyn Error>> {
-    assert_eq!(files.len(), workers);
-    let (done_tx, done_rx) = bounded::<()>(workers);
-    let mut dump_txs: Vec<Sender<()>> = Vec::with_capacity(workers);
-    let mut handles: Vec<thread::JoinHandle<()>> = Vec::with_capacity(workers);
-
-    for (thread_idx, file) in files.into_iter().enumerate() {
-        let worker_done_tx = done_tx.clone();
-        let (dump_tx, dump_rx) = bounded::<()>(1);
-        dump_txs.push(dump_tx);
-        handles.push(thread::spawn(move || {
-            worker_loop_file(
-                file,
-                workers,
-                thread_idx,
-                write_output,
-                worker_done_tx,
-                dump_rx,
-            )
-        }));
-    }
-    drop(done_tx);
-
-    for _ in 0..workers {
-        done_rx.recv().expect("worker hung up before completion");
-    }
-
-    if write_output {
-        println!("client,available,held,total,locked");
-    }
-
-    for tx in dump_txs {
-        tx.send(()).expect("worker hung up before dump signal");
-    }
-
-    for h in handles {
-        h.join().expect("worker panicked");
-    }
-
-    Ok(())
-}
-
 #[inline]
-fn worker_loop_file(
-    file: File,
-    workers: usize,
-    thread_idx: usize,
-    write_output: bool,
-    done_tx: Sender<()>,
-    dump_rx: Receiver<()>,
-) {
-    let reader = BufReader::with_capacity(1 << 20, file);
-    worker_loop(reader, workers, thread_idx, write_output, done_tx, dump_rx);
-}
-
-#[inline]
-fn worker_loop_reader(
+fn worker_loop(
     bytes: &[u8],
-    workers: usize,
-    thread_idx: usize,
-    write_output: bool,
-    done_tx: Sender<()>,
-    dump_rx: Receiver<()>,
-) {
-    let reader = Cursor::new(bytes);
-    worker_loop(reader, workers, thread_idx, write_output, done_tx, dump_rx);
-}
-
-#[inline]
-fn worker_loop<R: BufRead>(
-    reader: R,
-    workers: usize,
-    thread_idx: usize,
+    work_rx: Receiver<RowBatch>,
     write_output: bool,
     done_tx: Sender<()>,
     dump_rx: Receiver<()>,
 ) {
     let mut engine = Engine::new();
-    let mut it = CsvTransactionReader::new(reader);
     let mut record = TransactionRecord {
         client: 0,
         tx: 0,
@@ -165,22 +129,19 @@ fn worker_loop<R: BufRead>(
         amount: None,
     };
 
-    loop {
-        let result = it.next_for_thread_into(workers as u16, thread_idx as u16, &mut record);
-        match result {
-            Err(e) => {
-                eprintln!("error reading/parsing transaction stream: {}", e);
+    for batch in work_rx {
+        for row_ref in batch.iter() {
+            if let Err(e) = parse_row_ref_into(bytes, row_ref, &mut record) {
+                eprintln!("error parsing routed transaction row: {}", e);
                 continue;
-            },
-            Ok(false) => break,
-            Ok(true) => {
-                if let Err(e) = engine.process_transaction(&record) {
-                    eprintln!(
-                        "error processing account={} transaction={}: {}",
-                        record.client, record.tx, e
-                    );
-                }
-            },
+            }
+
+            if let Err(e) = engine.process_transaction(&record) {
+                eprintln!(
+                    "error processing account={} transaction={}: {}",
+                    record.client, record.tx, e
+                );
+            }
         }
     }
 
