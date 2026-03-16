@@ -25,15 +25,26 @@ fn bench_full_transaction_throughput(c: &mut Criterion) {
     group.throughput(Throughput::Elements((iterations * 2) as u64));
 
     let csv_input = build_csv_input(iterations);
-    let workers = 8;
+    let workers = 4;
 
     group.bench_with_input(
-        BenchmarkId::new("router_run", iterations),
+        BenchmarkId::new("router_run_reader", iterations),
         &iterations,
         |b, _| {
             b.iter(|| {
                 let reader = Cursor::new(&csv_input);
                 router::run_reader_without_output(reader, workers)
+                    .expect("router benchmark failed");
+            });
+        },
+    );
+
+    group.bench_with_input(
+        BenchmarkId::new("router_run_bytes", iterations),
+        &iterations,
+        |b, _| {
+            b.iter(|| {
+                router::run_bytes_without_output(&csv_input, workers)
                     .expect("router benchmark failed");
             });
         },

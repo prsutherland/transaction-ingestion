@@ -1,4 +1,3 @@
-use smallvec::SmallVec;
 use std::error::Error;
 
 use super::parser::{parse_u16_ascii, trim_ascii};
@@ -7,20 +6,11 @@ use super::row::RowRef;
 pub struct RoutedRowScanner<'a> {
     bytes: &'a [u8],
     cursor: usize,
-    beginning_quotes: SmallVec<[isize; 8]>,
-    ending_quotes: SmallVec<[usize; 8]>,
 }
 
 impl<'a> RoutedRowScanner<'a> {
     pub fn new(bytes: &'a [u8]) -> Self {
-        let mut beginning_quotes = SmallVec::<[isize; 8]>::with_capacity(4);
-        beginning_quotes.push(-1);
-        Self {
-            bytes,
-            cursor: 0,
-            beginning_quotes,
-            ending_quotes: SmallVec::<[usize; 8]>::with_capacity(4),
-        }
+        Self { bytes, cursor: 0 }
     }
 
     #[inline]
@@ -41,8 +31,6 @@ impl<'a> RoutedRowScanner<'a> {
             match route_row_for_worker(
                 row,
                 workers,
-                &mut self.beginning_quotes,
-                &mut self.ending_quotes,
             )? {
                 None => continue,
                 Some(worker_idx) => return Ok(Some((worker_idx as usize, row_ref))),
@@ -107,41 +95,26 @@ impl<'a> RoutedRowScanner<'a> {
 fn route_row_for_worker(
     row: &[u8],
     workers: u16,
-    beginning_quotes: &mut SmallVec<[isize; 8]>,
-    ending_quotes: &mut SmallVec<[usize; 8]>,
 ) -> Result<Option<u16>, Box<dyn Error>> {
-    collect_field_bounds(row, beginning_quotes, ending_quotes)?;
-
-    if beginning_quotes.len() < 2 {
-        return Err("missing required fields".into());
-    }
-
-    let mut quotes = beginning_quotes
-        .iter()
-        .zip(ending_quotes.iter())
-        .map(|(start, end)| trim_ascii(&row[(*start + 1) as usize..*end]));
-    let tx_type_field = quotes.next().unwrap();
+    let (tx_type_field, client_field) = read_first_two_fields(row)?;
     if tx_type_field.starts_with(b"ty") {
         return Ok(None);
     }
 
-    let client = parse_u16_ascii(quotes.next().unwrap()).ok_or("invalid client")?;
+    let client = parse_u16_ascii(client_field).ok_or("invalid client")?;
     Ok(Some(client % workers))
 }
 
 #[inline]
-fn collect_field_bounds(
+fn read_first_two_fields(
     row: &[u8],
-    beginning_quotes: &mut SmallVec<[isize; 8]>,
-    ending_quotes: &mut SmallVec<[usize; 8]>,
-) -> Result<(), Box<dyn Error>> {
-    beginning_quotes.clear();
-    beginning_quotes.push(-1);
-    ending_quotes.clear();
-
+) -> Result<(&[u8], &[u8]), Box<dyn Error>> {
+    let mut field_starts = [0usize, 0usize];
+    let mut field_ends = [0usize, 0usize];
+    let mut field_idx = 0usize;
+    let mut field_start = 0usize;
     let mut pending_quote = false;
     let mut in_quotes = false;
-    let mut cell_had_quotes = false;
 
     for (idx, b) in row.iter().enumerate() {
         if pending_quote {
@@ -150,7 +123,6 @@ fn collect_field_bounds(
                 continue;
             }
             in_quotes = false;
-            ending_quotes.push(idx.saturating_sub(1));
         }
 
         match *b {
@@ -159,39 +131,39 @@ fn collect_field_bounds(
                     pending_quote = true;
                 } else {
                     in_quotes = true;
-                    *beginning_quotes.last_mut().unwrap() = idx as isize;
-                    cell_had_quotes = true;
                 }
             }
             b',' if !in_quotes => {
-                beginning_quotes.push(idx as isize);
-                if !cell_had_quotes {
-                    ending_quotes.push(idx);
+                if field_idx < 2 {
+                    field_starts[field_idx] = field_start;
+                    field_ends[field_idx] = idx;
+                    field_idx += 1;
+                    if field_idx == 2 {
+                        break;
+                    }
                 }
-                cell_had_quotes = false;
+                field_start = idx + 1;
             }
             _ => {}
         }
     }
 
-    if pending_quote {
-        ending_quotes.push(row.len().saturating_sub(1));
-        pending_quote = false;
-        in_quotes = false;
+    if field_idx < 2 {
+        return Err("missing required fields".into());
     }
 
-    if in_quotes || pending_quote {
-        return Err("mismatched quotes".into());
-    }
+    let first = strip_outer_quotes(trim_ascii(&row[field_starts[0]..field_ends[0]]));
+    let second = strip_outer_quotes(trim_ascii(&row[field_starts[1]..field_ends[1]]));
+    Ok((first, second))
+}
 
-    if ending_quotes.len() + 1 == beginning_quotes.len() {
-        ending_quotes.push(row.len());
+#[inline]
+fn strip_outer_quotes(field: &[u8]) -> &[u8] {
+    if field.len() >= 2 && field[0] == b'"' && field[field.len() - 1] == b'"' {
+        &field[1..field.len() - 1]
+    } else {
+        field
     }
-    if beginning_quotes.len() != ending_quotes.len() {
-        return Err("mismatched quotes".into());
-    }
-
-    Ok(())
 }
 
 #[cfg(test)]
