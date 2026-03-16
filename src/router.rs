@@ -8,11 +8,15 @@ use std::{
     thread,
 };
 
-use crate::csv::parser::parse_row_ref_into;
-use crate::csv::row::{ROUTER_BATCH_SIZE, RowBatch};
-use crate::csv::scanner::RoutedRowScanner;
-use crate::engine::Engine;
-use crate::transaction::{TransactionRecord, TransactionType};
+use crate::{
+    csv::{
+        parser::parse_row_ref_into,
+        row::{ROUTER_BATCH_SIZE, RowBatch},
+        scanner::RoutedRowScanner,
+    },
+    engine::Engine,
+    transaction::{TransactionRecord, TransactionType},
+};
 
 pub fn run(path: &Path, workers: usize) -> Result<(), Box<dyn Error>> {
     assert!(workers > 0);

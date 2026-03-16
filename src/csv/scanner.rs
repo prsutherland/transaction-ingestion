@@ -193,3 +193,57 @@ fn collect_field_bounds(
 
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::RoutedRowScanner;
+
+    #[test]
+    fn next_routed_row_skips_header_and_empty_rows() {
+        let bytes = b"type,client,tx,amount\n\n deposit , 1,1,1.0\nwithdrawal,2,2,0.5\n";
+        let mut scanner = RoutedRowScanner::new(bytes);
+
+        let first = scanner
+            .next_routed_row(2)
+            .expect("routing should succeed")
+            .expect("first data row should exist");
+        let second = scanner
+            .next_routed_row(2)
+            .expect("routing should succeed")
+            .expect("second data row should exist");
+        let done = scanner.next_routed_row(2).expect("routing should succeed");
+
+        assert_eq!(first.0, 1);
+        assert_eq!(second.0, 0);
+        assert!(done.is_none());
+    }
+
+    #[test]
+    fn next_row_ref_keeps_newline_inside_quoted_cells() {
+        let bytes = b"deposit,\"12\n34\",1,1.0\nwithdrawal,2,2,1.0\n";
+        let mut scanner = RoutedRowScanner::new(bytes);
+
+        let first = scanner.next_row_ref().expect("first row must exist");
+        let second = scanner.next_row_ref().expect("second row must exist");
+        let done = scanner.next_row_ref();
+
+        assert_eq!(
+            first.as_slice(bytes).expect("valid bounds"),
+            b"deposit,\"12\n34\",1,1.0"
+        );
+        assert_eq!(
+            second.as_slice(bytes).expect("valid bounds"),
+            b"withdrawal,2,2,1.0"
+        );
+        assert!(done.is_none());
+    }
+
+    #[test]
+    fn next_routed_row_errors_on_invalid_client() {
+        let bytes = b"deposit,abc,1,1.0\n";
+        let mut scanner = RoutedRowScanner::new(bytes);
+
+        let err = scanner.next_routed_row(4).expect_err("client must be numeric");
+        assert_eq!(err.to_string(), "invalid client");
+    }
+}

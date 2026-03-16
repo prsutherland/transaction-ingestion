@@ -1,9 +1,7 @@
-use std::io::Cursor;
+use std::hint::black_box;
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
-use transaction_ingestion::transaction::{
-    CsvTransactionReader, TransactionRecord, TransactionType,
-};
+use transaction_ingestion::csv::scanner::RoutedRowScanner;
 
 fn build_csv_input(iterations: u32) -> Vec<u8> {
     let mut csv_input = String::from("type,client,tx,amount\n");
@@ -17,34 +15,28 @@ fn build_csv_input(iterations: u32) -> Vec<u8> {
     csv_input.into_bytes()
 }
 
-fn bench_csv_parse_throughput(c: &mut Criterion) {
-    let mut group = c.benchmark_group("csv_parse_throughput");
+fn bench_csv_scanner_throughput(c: &mut Criterion) {
+    let mut group = c.benchmark_group("csv_scanner_throughput");
     let iterations = 100_000u32;
     group.throughput(Throughput::Elements((iterations * 2) as u64));
 
     let csv_input = build_csv_input(iterations);
 
     group.bench_with_input(
-        BenchmarkId::new("csv_parse_only", iterations),
+        BenchmarkId::new("scanner_only", iterations),
         &iterations,
         |b, _| {
             b.iter(|| {
-                let mut csv_reader = CsvTransactionReader::new(Cursor::new(&csv_input));
-                let mut record = TransactionRecord {
-                    client: 0,
-                    tx: 0,
-                    tx_type: TransactionType::Deposit,
-                    amount: None,
-                };
-
+                let mut scanner = RoutedRowScanner::new(&csv_input);
                 let mut total = 0;
-                while csv_reader
-                    .next_for_thread_into(1, 0, &mut record)
-                    .expect("failed to parse row")
+                while scanner
+                    .next_routed_row(1)
+                    .expect("failed to scan row")
+                    .is_some()
                 {
                     total += 1;
                 }
-                total
+                black_box(total)
             });
         },
     );
@@ -52,5 +44,5 @@ fn bench_csv_parse_throughput(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_csv_parse_throughput);
+criterion_group!(benches, bench_csv_scanner_throughput);
 criterion_main!(benches);

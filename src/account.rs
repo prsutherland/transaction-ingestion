@@ -7,7 +7,7 @@ use std::{
 
 use crate::err_msg;
 
-#[derive(PartialEq, Eq)]
+#[derive(PartialEq)]
 pub enum DisputedState {
     NotDisputed,
     Disputed,

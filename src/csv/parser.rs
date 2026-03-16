@@ -39,40 +39,6 @@ pub fn parse_row_ref_into(
     Ok(())
 }
 
-// #[inline]
-// fn finalize_row_for_thread_into(
-//     row: &[u8],
-//     workers: u16,
-//     thread_idx: u16,
-//     record: &mut TransactionRecord,
-//     beginning_quotes: &mut SmallVec<[isize; 8]>,
-//     ending_quotes: &mut SmallVec<[usize; 8]>,
-// ) -> Result<bool, Box<dyn Error>> {
-//     collect_field_bounds(row, beginning_quotes, ending_quotes)?;
-//     if beginning_quotes.len() < 3 {
-//         return Err("missing required fields".into());
-//     } else if beginning_quotes.len() > 4 {
-//         return Err("too many fields".into());
-//     }
-
-//     let mut quotes = beginning_quotes
-//         .iter()
-//         .zip(ending_quotes.iter())
-//         .map(|(start, end)| trim_ascii(&row[(*start + 1) as usize..*end]));
-//     let tx_type_field = quotes.next().unwrap();
-
-//     record.client = parse_u16_ascii(quotes.next().unwrap()).ok_or("invalid client")?;
-//     if record.client % workers != thread_idx {
-//         return Ok(false);
-//     }
-
-//     record.tx_type = parse_tx_type(tx_type_field)?;
-//     record.tx = parse_u32_ascii(quotes.next().unwrap()).ok_or("invalid tx")?;
-//     record.amount = parse_amount(quotes.next().unwrap_or(b""))?;
-
-//     Ok(true)
-// }
-
 #[inline]
 fn collect_field_bounds(
     row: &[u8],
@@ -232,4 +198,107 @@ fn parse_u32_ascii(bytes: &[u8]) -> Option<u32> {
         }
     }
     Some(n as u32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_row_ref_into, parse_u16_ascii, trim_ascii};
+    use crate::{
+        csv::row::RowRef,
+        transaction::{TransactionRecord, TransactionType},
+    };
+    use rust_decimal::Decimal;
+
+    fn blank_record() -> TransactionRecord {
+        TransactionRecord {
+            client: 0,
+            tx: 0,
+            tx_type: TransactionType::HeaderRow,
+            amount: None,
+        }
+    }
+
+    #[test]
+    fn parse_row_ref_into_parses_trimmed_fields() {
+        let bytes = b" deposit , 123 , 42 , 10.5000 ";
+        let row_ref = RowRef {
+            start: 0,
+            end: bytes.len(),
+        };
+        let mut record = blank_record();
+
+        parse_row_ref_into(bytes, row_ref, &mut record).expect("row should parse");
+
+        assert_eq!(record.client, 123);
+        assert_eq!(record.tx, 42);
+        assert_eq!(record.tx_type, TransactionType::Deposit);
+        assert_eq!(
+            record.amount,
+            Some(Decimal::from_str_exact("10.5000").expect("valid decimal"))
+        );
+    }
+
+    #[test]
+    fn parse_row_ref_into_rejects_invalid_client() {
+        let bytes = b"deposit,a123,42,1.0";
+        let row_ref = RowRef {
+            start: 0,
+            end: bytes.len(),
+        };
+        let mut record = blank_record();
+
+        let err = parse_row_ref_into(bytes, row_ref, &mut record).expect_err("must fail");
+        assert_eq!(err.to_string(), "invalid client");
+    }
+
+    #[test]
+    fn parse_row_ref_into_rejects_too_many_fields() {
+        let bytes = b"deposit,1,2,3.0,extra";
+        let row_ref = RowRef {
+            start: 0,
+            end: bytes.len(),
+        };
+        let mut record = blank_record();
+
+        let err = parse_row_ref_into(bytes, row_ref, &mut record).expect_err("must fail");
+        assert_eq!(err.to_string(), "too many fields");
+    }
+
+    #[test]
+    fn parse_row_ref_into_rejects_invalid_amount_precision() {
+        let bytes = b"deposit,1,2,1.23456";
+        let row_ref = RowRef {
+            start: 0,
+            end: bytes.len(),
+        };
+        let mut record = blank_record();
+
+        let err = parse_row_ref_into(bytes, row_ref, &mut record).expect_err("must fail");
+        assert_eq!(err.to_string(), "invalid amount");
+    }
+
+    #[test]
+    fn parse_row_ref_into_rejects_mismatched_quotes() {
+        let bytes = b"deposit,\"1,2,3.0";
+        let row_ref = RowRef {
+            start: 0,
+            end: bytes.len(),
+        };
+        let mut record = blank_record();
+
+        let err = parse_row_ref_into(bytes, row_ref, &mut record).expect_err("must fail");
+        assert_eq!(err.to_string(), "mismatched quotes");
+    }
+
+    #[test]
+    fn parse_u16_ascii_rejects_overflow() {
+        assert_eq!(parse_u16_ascii(b"65535"), Some(65535));
+        assert_eq!(parse_u16_ascii(b"65536"), None);
+    }
+
+    #[test]
+    fn trim_ascii_trims_both_ends() {
+        assert_eq!(trim_ascii(b"  abc\t"), b"abc");
+        assert_eq!(trim_ascii(b"\n\r"), b"");
+    }
 }

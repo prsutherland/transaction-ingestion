@@ -1,6 +1,5 @@
 use std::error::Error;
-use transaction_ingestion::input_path;
-use transaction_ingestion::router;
+use transaction_ingestion::{input_path, router};
 
 fn main() -> Result<(), Box<dyn Error>> {
     let path = input_path()?;
