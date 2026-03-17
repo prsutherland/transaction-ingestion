@@ -258,7 +258,7 @@ mod tests {
         let row_ref = RowRef {
             start: 0,
             end: bytes.len(),
-            client: 0,
+            client: 123,
         };
         let mut record = blank_record();
 
@@ -274,17 +274,17 @@ mod tests {
     }
 
     #[test]
-    fn parse_row_ref_into_rejects_invalid_client() {
+    fn parse_row_ref_into_uses_scanner_client() {
         let bytes = b"deposit,a123,42,1.0";
         let row_ref = RowRef {
             start: 0,
             end: bytes.len(),
-            client: 0,
+            client: 77,
         };
         let mut record = blank_record();
 
-        let err = parse_row_ref_into(bytes, &row_ref, &mut record).expect_err("must fail");
-        assert_eq!(err.to_string(), "invalid client");
+        parse_row_ref_into(bytes, &row_ref, &mut record).expect("row should parse");
+        assert_eq!(record.client, 77);
     }
 
     #[test]
