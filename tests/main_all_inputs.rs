@@ -47,6 +47,12 @@ fn run_input_file(path: &Path) -> (Vec<csv::StringRecord>, String) {
     )
 }
 
+fn run_without_input_path() -> std::process::Output {
+    Command::new(binary_path())
+        .output()
+        .expect("main binary should run")
+}
+
 fn input_path(file_name: &str) -> PathBuf {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("test_inputs")
@@ -93,4 +99,13 @@ fn main_processes_invalid_amounts_csv() {
     // Assumption: parse-layer amount validation rejects all rows before account creation.
     assert!(rows.is_empty());
     assert!(stderr.contains("invalid amount"));
+}
+
+#[test]
+fn main_requires_input_path_argument() {
+    let output = run_without_input_path();
+    assert!(!output.status.success());
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("no input path provided"));
 }

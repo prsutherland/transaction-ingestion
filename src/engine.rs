@@ -1,52 +1,51 @@
 use rust_decimal::Decimal;
 use rustc_hash::FxHashMap;
-use std::{collections::hash_map::Entry, error::Error, io::Write};
+use std::{collections::hash_map::Entry, io};
 
 use crate::{
     account::Account,
-    err_msg,
+    error::EngineError,
     transaction::{TransactionRecord, TransactionType},
 };
 
+/// In-memory account state machine keyed by client id.
+///
+/// Why hash-map backed: ingestion order can interleave clients heavily, and account
+/// lookups must stay near O(1) in the hot path.
 #[derive(Default)]
 pub struct Engine {
     lookup: FxHashMap<u16, Account>,
 }
 
 impl Engine {
+    /// Build an empty engine.
     pub fn new() -> Self {
         Self {
             lookup: FxHashMap::default(),
         }
     }
 
-    pub fn process_transaction(
-        &mut self,
-        record: &TransactionRecord,
-    ) -> Result<(), Box<dyn Error>> {
+    /// Apply one parsed transaction record to the target account state.
+    ///
+    /// Assumption: caller preserves per-client ordering (the router enforces this by
+    /// routing a client's rows to the same worker).
+    pub fn process_transaction(&mut self, record: &TransactionRecord) -> Result<(), EngineError> {
         let entry = self.lookup.entry(record.client);
         let inserted_new = matches!(entry, Entry::Vacant(_));
         let account = entry.or_insert_with(|| Account::new(record.client));
 
         let result = match record.tx_type {
             TransactionType::Deposit => {
-                if let Some(amount) = record.amount {
-                    account.deposit(record.tx, amount)
-                } else {
-                    Err(err_msg("amount is required"))?
-                }
+                let amount = record.amount.ok_or(EngineError::AmountRequired)?;
+                account.deposit(record.tx, amount)
             }
             TransactionType::Withdrawal => {
-                if let Some(amount) = record.amount {
-                    account.withdraw(record.tx, amount)
-                } else {
-                    Err(err_msg("amount is required"))?
-                }
+                let amount = record.amount.ok_or(EngineError::AmountRequired)?;
+                account.withdraw(record.tx, amount)
             }
             TransactionType::Dispute => account.dispute(record.tx),
             TransactionType::Resolve => account.resolve(record.tx),
             TransactionType::Chargeback => account.chargeback(record.tx),
-            TransactionType::HeaderRow => Ok(()), // Can't really happen
         };
 
         // Roll back first-touch account creation when a non-funding operation fails
@@ -58,7 +57,7 @@ impl Engine {
         result
     }
 
-    pub fn to_csv(&self, writer: &mut impl Write) -> Result<(), Box<dyn Error>> {
+    pub fn to_csv(&self, writer: &mut impl io::Write) -> io::Result<()> {
         // Account iteration order is intentionally unspecified (HashMap-backed) to keep
         // ingestion operations O(1) and avoid extra sort work in the hot path.
         for account in self.lookup.values() {

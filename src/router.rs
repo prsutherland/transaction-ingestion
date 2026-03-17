@@ -9,26 +9,54 @@ use crate::{
     transaction::{TransactionRecord, TransactionType},
 };
 
+/// Capacity of per-worker lock-free queues between router and workers.
+///
+/// Assumption: this depth is large enough to smooth short bursts without adding
+/// excessive memory footprint per worker.
 const ROUTER_QUEUE_DEPTH: usize = 64;
 type WorkItem = Option<Box<RowBatch>>;
 
+/// Run ingestion from a file path and print account output to stdout.
+///
+/// Why this API exists: it is the CLI-facing path that combines mmap-based input
+/// and CSV emission in one call.
 pub fn run(path: &Path, workers: usize) -> Result<(), Box<dyn Error>> {
-    run_path_inner(path, workers as u16, true)
+    run_path_inner(path, validated_worker_count(workers)?, true)
 }
 
+/// Run ingestion from a file path without writing output.
+///
+/// This is used by benchmarks to isolate ingest/compute cost from stdout overhead.
 pub fn run_path_without_output(path: &Path, workers: usize) -> Result<(), Box<dyn Error>> {
-    run_path_inner(path, workers as u16, false)
+    run_path_inner(path, validated_worker_count(workers)?, false)
 }
 
+/// Run ingestion from any buffered reader without writing output.
+///
+/// Why reader support matters: tests can feed in-memory fixtures and exercise the
+/// same pipeline without filesystem dependencies.
 pub fn run_reader_without_output<R: BufRead>(
     reader: R,
     workers: usize,
 ) -> Result<(), Box<dyn Error>> {
-    run_reader_inner(reader, workers as u16, false)
+    run_reader_inner(reader, validated_worker_count(workers)?, false)
 }
 
+/// Run ingestion from a raw byte slice without writing output.
+///
+/// This is the lowest-overhead entry point for microbenchmarks.
 pub fn run_bytes_without_output(bytes: &[u8], workers: usize) -> Result<(), Box<dyn Error>> {
-    run_slice_inner(bytes, workers as u16, false)
+    run_slice_inner(bytes, validated_worker_count(workers)?, false)
+}
+
+fn validated_worker_count(workers: usize) -> Result<u16, Box<dyn Error>> {
+    // Routing uses a bitmask (`client & (workers - 1)`), so worker count must be
+    // a power-of-two to keep distribution correct and lock-free.
+    let workers = u16::try_from(workers).map_err(|_| "worker count exceeds u16 range")?;
+    if !workers.is_power_of_two() {
+        return Err("workers must be a non-zero power of two".into());
+    }
+    Ok(workers)
 }
 
 fn run_reader_inner<R: BufRead>(
@@ -36,7 +64,6 @@ fn run_reader_inner<R: BufRead>(
     workers: u16,
     write_output: bool,
 ) -> Result<(), Box<dyn Error>> {
-    assert!(workers > 0);
     let mut raw = Vec::with_capacity(1 << 20);
     let mut reader = reader;
     reader.read_to_end(&mut raw)?;
@@ -44,8 +71,8 @@ fn run_reader_inner<R: BufRead>(
 }
 
 fn run_path_inner(path: &Path, workers: u16, write_output: bool) -> Result<(), Box<dyn Error>> {
-    assert!(workers > 0);
     let file = File::open(path)?;
+    // SAFETY: file is opened read-only and the mapping lives for the duration of this function
     let map = unsafe { MmapOptions::new().map(&file)? };
     let _ = map.advise(Advice::Sequential);
     let _ = map.advise(Advice::WillNeed);
@@ -53,14 +80,12 @@ fn run_path_inner(path: &Path, workers: u16, write_output: bool) -> Result<(), B
 }
 
 fn run_slice_inner(raw: &[u8], workers: u16, write_output: bool) -> Result<(), Box<dyn Error>> {
+    debug_assert!(workers > 0 && workers.is_power_of_two());
+
     let mut work_txs: Vec<Producer<WorkItem>> = Vec::with_capacity(workers as usize);
     let mut work_rxs: Vec<Consumer<WorkItem>> = Vec::with_capacity(workers as usize);
     let (recycle_tx, recycle_rx) =
         bounded::<Box<RowBatch>>(workers as usize * (ROUTER_QUEUE_DEPTH + 2));
-
-    if !workers.is_power_of_two() {
-        return Err("workers must be a power of two".into());
-    }
     let worker_mask = workers - 1;
     for _ in 0..workers {
         let (work_tx, work_rx) = RingBuffer::<WorkItem>::new(ROUTER_QUEUE_DEPTH);
@@ -95,6 +120,8 @@ fn run_slice_inner(raw: &[u8], workers: u16, write_output: bool) -> Result<(), B
                 }
                 Ok(None) => break,
                 Err(e) => {
+                    // Policy: malformed rows are logged and skipped so one bad record
+                    // does not terminate the whole ingestion stream.
                     eprintln!("error reading/parsing transaction stream: {}", e);
                 }
             }
@@ -136,6 +163,7 @@ fn worker_loop(
     recycle_tx: Sender<Box<RowBatch>>,
 ) -> Engine {
     let mut engine = Engine::new();
+    // Reuse one transaction buffer per worker to avoid per-row allocations.
     let mut record = TransactionRecord {
         client: 0,
         tx: 0,

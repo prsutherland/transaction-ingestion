@@ -1,12 +1,10 @@
 use rust_decimal::Decimal;
 use rustc_hash::FxHashMap;
-use std::{
-    collections::hash_map::Entry::{Occupied, Vacant},
-    error::Error,
-};
+use std::collections::hash_map::Entry::{Occupied, Vacant};
 
-use crate::err_msg;
+use crate::error::EngineError;
 
+/// Dispute lifecycle state for a recorded deposit transaction.
 #[derive(PartialEq)]
 pub enum DisputedState {
     NotDisputed,
@@ -14,6 +12,10 @@ pub enum DisputedState {
     ChargedBack,
 }
 
+/// Per-transaction metadata retained for dispute/resolve/chargeback workflows.
+///
+/// Why we retain this ledger: lifecycle operations can arrive long after the
+/// original deposit, so account state must keep historical references by `tx`.
 pub struct TransactionState {
     pub tx: u32,
     pub amount: Decimal,
@@ -21,6 +23,10 @@ pub struct TransactionState {
     pub disputed_state: DisputedState,
 }
 
+/// Aggregate account state and transaction history for one client.
+///
+/// Assumption: each account is mutated by a single worker thread at a time,
+/// allowing this type to stay lock-free.
 pub struct Account {
     pub client: u16,
     pub available: Decimal,
@@ -42,14 +48,15 @@ impl Account {
         }
     }
 
-    pub fn deposit(&mut self, tx: u32, amount: Decimal) -> Result<(), Box<dyn Error>> {
+    /// Record inbound funds and remember the transaction for dispute lifecycle checks.
+    pub fn deposit(&mut self, tx: u32, amount: Decimal) -> Result<(), EngineError> {
         if amount.is_sign_negative() {
-            Err(err_msg("amount cannot be negative"))
+            Err(EngineError::NegativeAmount)
         } else if self.locked {
-            Err(err_msg("account is locked"))
+            Err(EngineError::AccountLocked)
         } else {
             match self.transactions.entry(tx) {
-                Occupied(_) => Err(err_msg("transaction already exists")),
+                Occupied(_) => Err(EngineError::DuplicateTransaction),
                 Vacant(entry) => {
                     entry.insert(TransactionState {
                         tx,
@@ -64,16 +71,17 @@ impl Account {
         }
     }
 
-    pub fn withdraw(&mut self, tx: u32, amount: Decimal) -> Result<(), Box<dyn Error>> {
+    /// Record outbound funds when enough available balance exists.
+    pub fn withdraw(&mut self, tx: u32, amount: Decimal) -> Result<(), EngineError> {
         if amount.is_sign_negative() {
-            Err(err_msg("amount cannot be negative"))
+            Err(EngineError::NegativeAmount)
         } else if self.locked {
-            Err(err_msg("account is locked"))
+            Err(EngineError::AccountLocked)
         } else if self.available < amount {
-            Err(err_msg("insufficient funds"))
+            Err(EngineError::InsufficientFunds)
         } else {
             match self.transactions.entry(tx) {
-                Occupied(_) => Err(err_msg("transaction already exists")),
+                Occupied(_) => Err(EngineError::DuplicateTransaction),
                 Vacant(entry) => {
                     entry.insert(TransactionState {
                         tx,
@@ -88,10 +96,11 @@ impl Account {
         }
     }
 
-    pub fn dispute(&mut self, tx: u32) -> Result<(), Box<dyn Error>> {
+    /// Move funds from available to held while a deposit is under dispute.
+    pub fn dispute(&mut self, tx: u32) -> Result<(), EngineError> {
         let amount = self.update_tx_with(tx, |transaction| {
             if transaction.disputed_state != DisputedState::NotDisputed {
-                Err(err_msg("transaction already disputed"))?
+                return Err(EngineError::AlreadyDisputed);
             }
             transaction.disputed_state = DisputedState::Disputed;
             Ok(())
@@ -103,13 +112,14 @@ impl Account {
         Ok(())
     }
 
-    pub fn resolve(&mut self, tx: u32) -> Result<(), Box<dyn Error>> {
+    /// Release held funds back to available after a successful dispute review.
+    pub fn resolve(&mut self, tx: u32) -> Result<(), EngineError> {
         let amount = self.update_tx_with(tx, |transaction| {
             if transaction.disputed_state == DisputedState::NotDisputed {
-                Err(err_msg("transaction not disputed"))?
+                return Err(EngineError::NotDisputed);
             }
             if transaction.disputed_state == DisputedState::ChargedBack {
-                Err(err_msg("transaction already charged back"))?
+                return Err(EngineError::AlreadyChargedBack);
             }
             transaction.disputed_state = DisputedState::NotDisputed;
             Ok(())
@@ -120,10 +130,11 @@ impl Account {
         Ok(())
     }
 
-    pub fn chargeback(&mut self, tx: u32) -> Result<(), Box<dyn Error>> {
+    /// Finalize a dispute by removing held funds and freezing the account.
+    pub fn chargeback(&mut self, tx: u32) -> Result<(), EngineError> {
         let amount = self.update_tx_with(tx, |transaction| {
             if transaction.disputed_state != DisputedState::Disputed {
-                Err(err_msg("transaction not disputed"))?
+                return Err(EngineError::NotDisputed);
             }
             transaction.disputed_state = DisputedState::ChargedBack;
             Ok(())
@@ -141,8 +152,8 @@ impl Account {
     fn update_tx_with(
         &mut self,
         tx: u32,
-        f: impl FnOnce(&mut TransactionState) -> Result<(), Box<dyn Error>>,
-    ) -> Result<Decimal, Box<dyn Error>> {
+        f: impl FnOnce(&mut TransactionState) -> Result<(), EngineError>,
+    ) -> Result<Decimal, EngineError> {
         let transaction = self.transactions.entry(tx);
         match transaction {
             Occupied(mut entry) => {
@@ -153,13 +164,13 @@ impl Account {
                 // Theoretically, disputing a withdrawal would require our system to
                 // claw back which is a separate mechanism.
                 if !transaction.is_deposit {
-                    Err(err_msg("transaction is not a deposit"))
+                    Err(EngineError::NotDeposit)
                 } else {
                     f(transaction)?;
                     Ok(transaction.amount)
                 }
             }
-            Vacant(_) => Err(err_msg("transaction not found")),
+            Vacant(_) => Err(EngineError::TransactionNotFound),
         }
     }
 }
