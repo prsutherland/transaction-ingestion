@@ -4,32 +4,43 @@ use super::error::CsvError;
 use super::parser::parse_u16_ascii;
 use super::row::RowRef;
 
+/// Streaming row scanner that also computes worker routing keys.
+///
+/// Why scanner and parser are separate: routing only needs the client field, so we
+/// can defer full parsing until a row reaches its destination worker.
 pub struct RoutedRowScanner<'a> {
     bytes: &'a [u8],
     cursor: usize,
 }
 
 impl<'a> RoutedRowScanner<'a> {
+    /// Build a scanner over an immutable input byte buffer.
     pub fn new(bytes: &'a [u8]) -> Self {
         Self { bytes, cursor: 0 }
     }
 
     #[inline]
+    /// Return the next non-header row and its worker index.
+    ///
+    /// Assumption: `worker_mask` is `workers - 1` where `workers` is a power of two.
+    /// This lets us route with a fast bitmask (`client & worker_mask`).
     pub fn next_routed_row(
         &mut self,
         worker_mask: u16,
     ) -> Result<Option<(usize, RowRef)>, CsvError> {
         loop {
-            let Some((row_ref, commas)) = self.next_row_ref() else {
+            let Some((mut row_ref, commas)) = self.next_row_ref() else {
                 return Ok(None);
             };
 
             let row = row_ref.as_slice(self.bytes)?;
+            // Headers and blank lines are skipped here so workers only see data rows.
             if row.is_empty() || row.starts_with(b"ty") || row.starts_with(b"\"ty") {
                 continue;
             }
 
-            let worker_idx = route_row_for_worker(row, worker_mask, &commas)?;
+            let (client, worker_idx) = route_row_for_worker(row, worker_mask, &commas)?;
+            row_ref.client = client;
             return Ok(Some((worker_idx as usize, row_ref)));
         }
     }
@@ -75,7 +86,14 @@ impl<'a> RoutedRowScanner<'a> {
                         end -= 1;
                     }
                     self.cursor = i + 1;
-                    return Some((RowRef { start, end }, commas));
+                    return Some((
+                        RowRef {
+                            start,
+                            end,
+                            client: 0,
+                        },
+                        commas,
+                    ));
                 }
                 b',' if !in_quotes && commas.len() < 2 => {
                     commas.push(i - start);
@@ -90,7 +108,14 @@ impl<'a> RoutedRowScanner<'a> {
         while end > start && self.bytes[end - 1].is_ascii_whitespace() {
             end -= 1;
         }
-        Some((RowRef { start, end }, commas))
+        Some((
+            RowRef {
+                start,
+                end,
+                client: 0,
+            },
+            commas,
+        ))
     }
 }
 
@@ -99,10 +124,12 @@ fn route_row_for_worker(
     row: &[u8],
     worker_mask: u16,
     commas: &ArrayVec<usize, 2>,
-) -> Result<u16, CsvError> {
+) -> Result<(u16, u16), CsvError> {
     let client_field = read_second_field(row, commas)?;
     let client = parse_u16_ascii(client_field).ok_or(CsvError::InvalidClient)?;
-    Ok(client & worker_mask)
+    // Keep all rows for one client on the same worker so account mutation stays
+    // single-threaded per client without locks.
+    Ok((client, client & worker_mask))
 }
 
 #[inline]
@@ -211,6 +238,21 @@ mod tests {
         let done = scanner.next_routed_row(3).expect("routing should succeed");
 
         assert_eq!(first.0, 1);
+        assert!(done.is_none());
+    }
+
+    #[test]
+    fn next_routed_row_treats_ty_prefix_rows_as_headers() {
+        let bytes = b"typhoon,1,1,1.0\ndeposit,2,2,1.0\n";
+        let mut scanner = RoutedRowScanner::new(bytes);
+
+        let first = scanner
+            .next_routed_row(3)
+            .expect("routing should succeed")
+            .expect("data row should exist");
+        let done = scanner.next_routed_row(3).expect("routing should succeed");
+
+        assert_eq!(first.0, 2);
         assert!(done.is_none());
     }
 }

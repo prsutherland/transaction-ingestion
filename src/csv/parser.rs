@@ -8,14 +8,21 @@ use crate::{
 };
 
 #[inline]
+/// Parse one routed CSV row into a reusable transaction buffer.
+///
+/// Why parse "into" an existing record: workers mutate a single `TransactionRecord`
+/// per loop iteration to keep allocation pressure low.
+///
+/// Assumption: rows use the challenge schema (`type, client, tx, amount`) where
+/// `amount` may be empty for non-funding transaction kinds.
 pub fn parse_row_ref_into(
     bytes: &[u8],
-    row_ref: RowRef,
+    row_ref: &RowRef,
     record: &mut TransactionRecord,
 ) -> Result<(), CsvError> {
     let row = row_ref.as_slice(bytes)?;
     let mut beginning_quotes: ArrayVec<isize, 8> = ArrayVec::new();
-    let _ = beginning_quotes.try_push(-1);
+    beginning_quotes.push(-1);
     let mut ending_quotes: ArrayVec<usize, 8> = ArrayVec::new();
 
     collect_field_bounds(row, &mut beginning_quotes, &mut ending_quotes)?;
@@ -32,7 +39,8 @@ pub fn parse_row_ref_into(
         .map(|(start, end)| trim_ascii(&row[(*start + 1) as usize..*end]));
     let tx_type_field = quotes.next().unwrap();
 
-    record.client = parse_u16_ascii(quotes.next().unwrap()).ok_or(CsvError::InvalidClient)?;
+    let _ = quotes.next(); // Skip client field
+    record.client = row_ref.client;
     record.tx_type = parse_tx_type(tx_type_field)?;
     record.tx = parse_u32_ascii(quotes.next().unwrap()).ok_or(CsvError::InvalidTx)?;
     record.amount = parse_amount(quotes.next().unwrap_or(b""))?;
@@ -46,10 +54,8 @@ fn collect_field_bounds(
     beginning_quotes: &mut ArrayVec<isize, 8>,
     ending_quotes: &mut ArrayVec<usize, 8>,
 ) -> Result<(), CsvError> {
-    beginning_quotes.clear();
-    let _ = beginning_quotes.try_push(-1);
-    ending_quotes.clear();
-
+    // We track per-field start/end boundaries instead of splitting the row.
+    // This keeps parsing zero-copy and correctly handles commas embedded in quotes.
     let mut pending_quote = false;
     let mut in_quotes = false;
     let mut cell_had_quotes = false;
@@ -115,6 +121,8 @@ fn collect_field_bounds(
 
 #[inline]
 fn parse_tx_type(bytes: &[u8]) -> Result<TransactionType, CsvError> {
+    // Two-byte prefixes intentionally trade strictness for speed.
+    // The pipeline assumes canonical labels, and tests lock in this behavior.
     if bytes.len() < 2 {
         return Err(CsvError::InvalidType);
     }
@@ -124,7 +132,6 @@ fn parse_tx_type(bytes: &[u8]) -> Result<TransactionType, CsvError> {
         b"di" => Ok(TransactionType::Dispute),
         b"re" => Ok(TransactionType::Resolve),
         b"ch" => Ok(TransactionType::Chargeback),
-        b"ty" => Ok(TransactionType::HeaderRow),
         _ => Err(CsvError::InvalidType),
     }
 }
@@ -172,6 +179,7 @@ fn parse_amount(bytes: &[u8]) -> Result<Option<Decimal>, CsvError> {
 }
 
 #[inline]
+/// Trim ASCII whitespace around a field without allocating.
 pub fn trim_ascii(bytes: &[u8]) -> &[u8] {
     let mut start = 0usize;
     let mut end = bytes.len();
@@ -187,6 +195,10 @@ pub fn trim_ascii(bytes: &[u8]) -> &[u8] {
 }
 
 #[inline]
+/// Parse an unsigned 16-bit integer from ASCII bytes.
+///
+/// This parser is used in routing and avoids UTF-8 conversion to keep early-stage
+/// validation cheap.
 pub fn parse_u16_ascii(bytes: &[u8]) -> Option<u16> {
     if bytes.is_empty() {
         return None;
@@ -235,7 +247,7 @@ mod tests {
         TransactionRecord {
             client: 0,
             tx: 0,
-            tx_type: TransactionType::HeaderRow,
+            tx_type: TransactionType::Deposit,
             amount: None,
         }
     }
@@ -246,10 +258,11 @@ mod tests {
         let row_ref = RowRef {
             start: 0,
             end: bytes.len(),
+            client: 123,
         };
         let mut record = blank_record();
 
-        parse_row_ref_into(bytes, row_ref, &mut record).expect("row should parse");
+        parse_row_ref_into(bytes, &row_ref, &mut record).expect("row should parse");
 
         assert_eq!(record.client, 123);
         assert_eq!(record.tx, 42);
@@ -261,16 +274,31 @@ mod tests {
     }
 
     #[test]
-    fn parse_row_ref_into_rejects_invalid_client() {
+    fn parse_row_ref_into_uses_scanner_client() {
         let bytes = b"deposit,a123,42,1.0";
         let row_ref = RowRef {
             start: 0,
             end: bytes.len(),
+            client: 77,
         };
         let mut record = blank_record();
 
-        let err = parse_row_ref_into(bytes, row_ref, &mut record).expect_err("must fail");
-        assert_eq!(err.to_string(), "invalid client");
+        parse_row_ref_into(bytes, &row_ref, &mut record).expect("row should parse");
+        assert_eq!(record.client, 77);
+    }
+
+    #[test]
+    fn parse_row_ref_into_accepts_prefixed_type_tokens() {
+        let bytes = b"deposit_extra,1,42,1.0";
+        let row_ref = RowRef {
+            start: 0,
+            end: bytes.len(),
+            client: 0,
+        };
+        let mut record = blank_record();
+
+        parse_row_ref_into(bytes, &row_ref, &mut record).expect("row should parse");
+        assert_eq!(record.tx_type, TransactionType::Deposit);
     }
 
     #[test]
@@ -279,10 +307,11 @@ mod tests {
         let row_ref = RowRef {
             start: 0,
             end: bytes.len(),
+            client: 0,
         };
         let mut record = blank_record();
 
-        let err = parse_row_ref_into(bytes, row_ref, &mut record).expect_err("must fail");
+        let err = parse_row_ref_into(bytes, &row_ref, &mut record).expect_err("must fail");
         assert_eq!(err.to_string(), "too many fields");
     }
 
@@ -292,10 +321,11 @@ mod tests {
         let row_ref = RowRef {
             start: 0,
             end: bytes.len(),
+            client: 0,
         };
         let mut record = blank_record();
 
-        let err = parse_row_ref_into(bytes, row_ref, &mut record).expect_err("must fail");
+        let err = parse_row_ref_into(bytes, &row_ref, &mut record).expect_err("must fail");
         assert_eq!(err.to_string(), "invalid amount");
     }
 
@@ -305,10 +335,11 @@ mod tests {
         let row_ref = RowRef {
             start: 0,
             end: bytes.len(),
+            client: 0,
         };
         let mut record = blank_record();
 
-        let err = parse_row_ref_into(bytes, row_ref, &mut record).expect_err("must fail");
+        let err = parse_row_ref_into(bytes, &row_ref, &mut record).expect_err("must fail");
         assert_eq!(err.to_string(), "invalid amount");
     }
 
@@ -319,10 +350,11 @@ mod tests {
             let row_ref = RowRef {
                 start: 0,
                 end: bytes.len(),
+                client: 0,
             };
             let mut record = blank_record();
 
-            let err = parse_row_ref_into(bytes, row_ref, &mut record).expect_err("must fail");
+            let err = parse_row_ref_into(bytes, &row_ref, &mut record).expect_err("must fail");
             assert_eq!(err.to_string(), "invalid amount");
         }
     }
@@ -333,10 +365,11 @@ mod tests {
         let row_ref = RowRef {
             start: 0,
             end: bytes.len(),
+            client: 0,
         };
         let mut record = blank_record();
 
-        let err = parse_row_ref_into(bytes, row_ref, &mut record).expect_err("must fail");
+        let err = parse_row_ref_into(bytes, &row_ref, &mut record).expect_err("must fail");
         assert_eq!(err.to_string(), "mismatched quotes");
     }
 

@@ -1,5 +1,10 @@
 use std::fmt::{self, Display, Formatter};
 
+/// Parsing and row-shape failures for CSV ingestion stages.
+///
+/// Keeping CSV errors separate from `EngineError` makes it explicit whether a
+/// row was syntactically invalid versus semantically rejected by account
+/// policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CsvError {
     InvalidRowReferenceBounds,
