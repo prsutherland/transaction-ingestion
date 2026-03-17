@@ -1,4 +1,5 @@
 use arrayvec::ArrayVec;
+use memchr::{memchr, memchr_iter};
 
 use super::error::CsvError;
 use super::parser::parse_u16_ascii;
@@ -56,9 +57,52 @@ impl<'a> RoutedRowScanner<'a> {
             i += 1;
         }
         let start = i;
+        let mut commas: ArrayVec<usize, 2> = ArrayVec::new();
+
+        // Fast path for the common case: unquoted rows.
+        if let Some(newline_rel) = memchr(b'\n', &self.bytes[start..]) {
+            let newline = start + newline_rel;
+            if memchr(b'"', &self.bytes[start..newline]).is_none() {
+                for comma in memchr_iter(b',', &self.bytes[start..newline]).take(2) {
+                    commas.push(comma);
+                }
+
+                let mut end = newline;
+                if end > start && self.bytes[end - 1] == b'\r' {
+                    end -= 1;
+                }
+                self.cursor = newline + 1;
+                return Some((
+                    RowRef {
+                        start,
+                        end,
+                        client: 0,
+                    },
+                    commas,
+                ));
+            }
+        } else if memchr(b'"', &self.bytes[start..]).is_none() {
+            self.cursor = self.bytes.len();
+            let mut end = self.bytes.len();
+            while end > start && self.bytes[end - 1].is_ascii_whitespace() {
+                end -= 1;
+            }
+
+            for comma in memchr_iter(b',', &self.bytes[start..end]).take(2) {
+                commas.push(comma);
+            }
+            return Some((
+                RowRef {
+                    start,
+                    end,
+                    client: 0,
+                },
+                commas,
+            ));
+        }
+
         let mut in_quotes = false;
         let mut pending_quote = false;
-        let mut commas: ArrayVec<usize, 2> = ArrayVec::new();
 
         while i < self.bytes.len() {
             let b = self.bytes[i];
