@@ -813,6 +813,7 @@ dependencies = [
  "criterion",
  "crossbeam-channel",
  "csv",
+ "memchr",
  "memmap2",
  "rtrb",
  "rust_decimal",

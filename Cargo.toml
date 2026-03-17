@@ -10,6 +10,7 @@ memmap2 = "0.9.10"
 rtrb = "0.3.3"
 rust_decimal = "1.40.0"
 rustc-hash = "2"
+memchr = "2"
 
 [dev-dependencies]
 criterion = "0.7"
